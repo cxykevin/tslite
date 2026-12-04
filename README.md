@@ -3,41 +3,120 @@
 `tslite` 是从 [tailscale.com/tsnet](https://pkg.go.dev/tailscale.com/tsnet) 裁剪而来的
 内嵌 Tailscale 节点，只保留 **HTTP(S) 服务转发**（含 WebSocket）所需能力。
 
-> 状态：正在裁剪中。当前仓库包含上游基线、裁剪计划与体积基准；
-> 可编译的 `tslite` 包在 `internal/` 迁移完成后提供。
-
-## 目标
-
-- 在 Go 程序里内嵌一个 Tailscale 节点，`Listen` 后直接 `http.Serve`
+- 在 Go 进程里直接 `Listen`，用标准 `net/http` 提供服务，无需 tailscaled
 - 支持 HTTP、HTTPS（Tailscale 签发证书或自带 `tls.Config`）
-- WebSocket 透明转发
-- 认证支持 AuthKey、AuthURL callback、OAuth ClientSecret
-- 状态存储与日志均可依赖注入
-- 默认构建即裁剪版，不依赖额外 `-tags`
+- WebSocket 透明转发（标准库 `httputil.ReverseProxy` 处理 101 Upgrade）
+- 认证：AuthKey、AuthURL callback、OAuth ClientSecret
+- 日志与状态存储均可依赖注入
+- 默认构建即裁剪版，不需要任何 `-tags`
 
-## 最小用法（裁剪完成后）
+## 安装
 
-```go
-srv := &tslite.Server{
-    Hostname: "my-service",
-    Dir:      "/var/lib/my-service",
-    AuthKey:  os.Getenv("TS_AUTHKEY"),
-}
-defer srv.Close()
-
-ln, err := srv.Listen("tcp", ":8080")
-if err != nil {
-    log.Fatal(err)
-}
-log.Fatal(http.Serve(ln, handler))
+```bash
+go get github.com/cxykevin/tslite
 ```
 
-完整示例见 [`examples/http-server`](examples/http-server/main.go)。
+## 最小用法
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	"os"
+
+	"github.com/cxykevin/tslite"
+)
+
+func main() {
+	srv := &tslite.Server{
+		Hostname: "my-service",
+		Dir:      "/var/lib/my-service", // 可选，默认 os.UserConfigDir()/tslite-<prog>
+		AuthKey:  os.Getenv("TS_AUTHKEY"),
+	}
+	srv.AuthURL = func(url string) {
+		log.Printf("open this URL to authenticate: %s", url)
+	}
+	defer srv.Close()
+
+	ln, err := srv.Listen("tcp", ":8080")
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Fatal(http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("hello from tslite\n"))
+	})))
+}
+```
+
+完整示例：
+
+- [`examples/http-server`](examples/http-server/main.go)：HTTP/HTTPS 反向代理，支持 WebSocket
+- [`examples/custom-tls`](examples/custom-tls/main.go)：使用自带证书的 HTTPS 监听
+
+## HTTPS
+
+```go
+// 使用 Tailscale 签发的证书（需在后台开启 MagicDNS 和 HTTPS）
+ln, err := srv.ListenTLS("tcp", ":443")
+
+// 或使用自带证书
+ln, err := srv.ListenTLSConfig("tcp", ":443", &tls.Config{
+	Certificates: []tls.Certificate{cert},
+})
+```
+
+## 认证
+
+按优先级：
+
+1. `Server.AuthKey`
+2. `TS_AUTHKEY` / `TS_AUTH_KEY`
+3. OAuth ClientSecret（`Server.ClientSecret` 或 `TS_CLIENT_SECRET`）
+4. `Server.AuthURL` callback
+5. 交互式登录 URL（回退到 `UserLogf`）
+
+已登录状态下 AuthKey 会被忽略；设置 `TSNET_FORCE_LOGIN=1` 可强制重新登录。
+
+## 日志与状态存储
+
+```go
+srv.SetLogger(log.Default())        // 同时设置 Logf 和 UserLogf
+srv.Logf = log.Printf               // 也可以单独设置
+srv.UserLogf = log.Printf
+srv.Store = myStore                 // 实现 ipn.StateStore 即可
+```
+
+- `Logf` 默认 `logger.Logf`（即 `log.Printf`）
+- `Store` 为 nil 时使用 `Dir/tailscaled.state` 文件存储
+- `Dir` 默认为 `os.UserConfigDir()/tslite-<程序名>`
+
+## 与 tsnet 的差异
+
+已删除：Funnel、Tailscale Services、SSH、UDP 监听、Taildrop、Taildrive、
+Serve 配置、Web 客户端、App Connector、Route Check、logtail 上传、
+Tailnet Lock、portmapper、系统策略等。
+
+保留：`Listen`、`Dial`、`HTTPClient`、`LocalClient`、`ListenTLS`、
+`ListenTLSConfig`、`Up`/`Start`/`Close`、`LookupIP`、`TailscaleIPs`、
+`CertDomains`。
+
+## 体积
+
+`CGO_ENABLED=0` + `-s -w` + `-trimpath` + UPX `--best --lzma`：
+
+| 版本 | 原始 | UPX |
+|---|---:|---:|
+| 完整 tsnet | 21.92 MiB | 6.42 MiB |
+| tslite（默认构建） | 17.39 MiB | **5.07 MiB** |
+
+详见 [`BENCH.md`](BENCH.md)。
 
 ## 文档
 
 - [`PLAN.md`](PLAN.md)：裁剪计划、依赖分级、阶段验收
-- [`BENCH.md`](BENCH.md)：裁前体积基准（完整版 vs 极限标签 vs UPX）
+- [`BENCH.md`](BENCH.md)：体积基准
 - [`UPSTREAM.md`](UPSTREAM.md)：上游同步与包映射
 
 ## 许可

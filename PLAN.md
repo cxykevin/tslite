@@ -1,5 +1,21 @@
 # tslite 裁剪计划
 
+## 执行状态（已完成）
+
+| 阶段 | 状态 | 结果 |
+|---|---|---|
+| P0 仓库与工具 | 完成 | https://github.com/cxykevin/tslite；`tools/fork.py`、`tools/fixbuildtags.py` |
+| P1 机械 fork | 完成 | 254 包 / 1143 文件迁入 `internal/`，`go build ./...` 通过 |
+| P2 根包裁剪 | 完成 | 2550 → 1537 行；AuthURL callback、SetLogger、Dir 默认、ListenTLSConfig |
+| P3 固化 omit | 完成 | buildfeatures 与文件级 tag 写入源码，默认构建即裁剪，保留 OAuth |
+| P4 测试 | 完成 | `tslite_test.go` + `integration_test.go`（`-tags=integration`） |
+| P5 文档与示例 | 完成 | README、`examples/http-server`、`examples/custom-tls` |
+
+体积：完整 6.42 MiB → tslite 5.07 MiB（UPX，详见 `BENCH.md`）。
+
+---
+
+
 > 目标：把 `tailscale.com/tsnet` 及相关内部包 fork 到 `github.com/cxykevin/tslite`，
 > 只保留「内嵌 HTTP(S) 服务转发（含 WebSocket）」所需能力。
 >

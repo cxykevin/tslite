@@ -15,11 +15,11 @@ tailscale.com/tsnet   ->  github.com/cxykevin/tslite        (根包 tslite)
 ## 同步流程
 
 1. `git -C .upstream/tailscale fetch && git -C .upstream/tailscale checkout <new-commit>`
-2. 运行 `tools/genmap.sh` 重新生成 `pkgmap.tsv`
-3. 运行 `tools/fork.sh` 重新拷贝依赖闭包并重写 import
-4. 运行 `tools/fixbuildtags.py` 固化本项目的默认裁剪开关
-5. `go build ./... && go test ./...`
-6. 人工审查 diff，重点看 `control/`、`ipn/`、`wgengine/` 的协议变化；
+2. 运行 `python3 tools/fork.py` 重新拷贝依赖闭包并重写 import
+3. 运行 `python3 tools/fixbuildtags.py` 固化本项目的默认裁剪开关
+4. （如需）重新应用根包的 API 裁剪与文档修改
+5. `go build ./... && go test .`
+6. 人工审查 diff，重点看 `control/`、`ipn/`、`wgengine/` 的协议变化
 
 ## 裁剪原则
 
