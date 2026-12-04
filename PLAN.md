@@ -1,7 +1,9 @@
 # tslite 裁剪计划
 
-> 目标：把 `tailscale.com/tsnet` 及相关内部包 fork 到 `github.com/cxykevin-tslite/*`，
+> 目标：把 `tailscale.com/tsnet` 及相关内部包 fork 到 `github.com/cxykevin/tslite`，
 > 只保留「内嵌 HTTP(S) 服务转发（含 WebSocket）」所需能力。
+>
+> 仓库：https://github.com/cxykevin/tslite（已创建并推送初始提交）
 >
 > 上游基线：`tailscale/tailscale@5ad3413af4fb992231d4b9f21abffce3a9e878ef`（2026-12-03）
 > 本地副本：`.upstream/tailscale`（40MB，1845 个非测试 .go 文件）
@@ -13,7 +15,7 @@
 | 项 | 决定 |
 |---|---|
 | API 风格 | tsnet 风格，不改调用方式 |
-| 认证 | AuthKey + AuthURL；AuthURL 由「打印」改为 callback |
+| 认证 | AuthKey + AuthURL callback + OAuth ClientSecret（保留 oauthkey） |
 | HTTPS | 自动证书（Tailscale ACME）+ 用户自带 `tls.Config` 都支持 |
 | WebSocket | 使用现有实现，不额外封装 |
 | 访问控制 | 不做（删除相关逻辑） |
@@ -149,7 +151,7 @@ health/healthmsg
 ### 方案 A（推荐）：单仓库 + internal 子包
 
 ```
-github.com/cxykevin-tslite/tslite        ← 根包，tsnet 风格 API
+github.com/cxykevin/tslite               ← 根包 tslite，tsnet 风格 API
   internal/
     ipn/ipnlocal/...
     wgengine/magicsock/...
@@ -158,14 +160,14 @@ github.com/cxykevin-tslite/tslite        ← 根包，tsnet 风格 API
 ```
 
 - 1 个 GitHub repo、1 个 go.mod、无版本同步问题
-- import 变为 `github.com/cxykevin-tslite/tslite/internal/net/dns`
+- import 变为 `github.com/cxykevin/tslite/internal/net/dns`
 - 外部使用者只 import 根包，内部包不暴露
 
 ### 方案 B：多模块 monorepo
 
-组织下按顶层目录建约 30 个 repo（`cxykevin-tslite/net`、`.../types`、`.../util` 等），
-`go.work` + `replace` 串联。符合「所有包进组织」的字面要求，但：
-30+ repo 的 tag/版本/CI 同步成本高，跨 repo 循环依赖需要反复拆包。
+按顶层目录拆约 30 个 repo（`cxykevin/tslite-net`、`...-types`、`...-util` 等），
+`go.work` + `replace` 串联。30+ repo 的 tag/版本/CI 同步成本高，
+跨 repo 循环依赖需要反复拆包，已排除。
 
 ### 方案 C：一包一 repo
 
@@ -179,12 +181,12 @@ github.com/cxykevin-tslite/tslite        ← 根包，tsnet 风格 API
 
 ### Phase 0：仓库与工具（0.5 天）
 
-- 初始化 `github.com/cxykevin-tslite/tslite` 仓库与 go.mod（go 1.27）
+- 初始化 `github.com/cxykevin/tslite` 仓库与 go.mod（go 1.27）
 - 保留 BSD-3-Clause 版权头；新增 `NOTICE` 声明 fork 来源；
   README 注明与 Tailscale 无隶属关系、不使用其商标
 - 生成工具：
   - `tools/genmap.go`：从 `go list -deps` 生成 `pkgmap.tsv`
-    （`tailscale.com/X` → `github.com/cxykevin-tslite/tslite/internal/X`）
+    （`tailscale.com/X` → `github.com/cxykevin/tslite/internal/X`）
   - `tools/fork.sh`：按映射表拷贝包源码并重写 import
   - `tools/refork.sh`：上游更新时重新生成，输出 diff 供人工复核
 - 产出：`pkgmap.tsv`、`CUTLOG.md`（记录每步删了什么、闭包变化）
@@ -414,7 +416,7 @@ func (s *Server) SetLogger(l Logger)
 
 ## 9. 已确认事项
 
-1. 仓库拓扑：**A（单 repo + internal）**，import 前缀 `github.com/cxykevin-tslite/tslite`。
+1. 仓库拓扑：**A（单 repo + internal）**，import 前缀 `github.com/cxykevin/tslite`。
 2. 体积目标：接受裁前实测的 5.03 MiB（UPX）作为基线，源码裁剪继续推进；
    若后续需要更小，再单独评估重写控制平面。
 3. 示例程序：`examples/http-server`（HTTP/HTTPS/WebSocket 反代）已可编译。

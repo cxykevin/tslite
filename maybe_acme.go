@@ -3,7 +3,7 @@
 
 //go:build !js && !ts_omit_acme
 
-package tsnet
+package tslite
 
 // Link in the ACME/TLS-cert feature so [Server.CertDomains],
 // [Server.ListenTLS], and related cert-fetch paths work out of the box.
@@ -12,7 +12,7 @@ package tsnet
 import (
 	"crypto/tls"
 
-	_ "tailscale.com/feature/acme"
+	_ "github.com/cxykevin/tslite/internal/feature/acme"
 )
 
 // getCert is the GetCertificate function used by ListenTLS and ListenFunnel.

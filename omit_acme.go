@@ -3,12 +3,12 @@
 
 //go:build js || ts_omit_acme
 
-package tsnet
+package tslite
 
 import (
 	"crypto/tls"
 
-	"tailscale.com/feature"
+	"github.com/cxykevin/tslite/internal/feature"
 )
 
 func (s *Server) getCert(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {

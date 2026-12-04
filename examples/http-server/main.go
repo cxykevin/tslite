@@ -26,7 +26,7 @@ import (
 	"syscall"
 	"time"
 
-	"tailscale.com/tsnet"
+	"github.com/cxykevin/tslite"
 )
 
 func main() {
@@ -45,7 +45,7 @@ func main() {
 		log.Fatalf("-upstream %q is not a valid absolute URL", *upstream)
 	}
 
-	srv := &tsnet.Server{
+	srv := &tslite.Server{
 		Hostname: *hostname,
 		Dir:      *stateDir,
 		AuthKey:  envOr("TS_AUTHKEY", os.Getenv("TS_AUTH_KEY")),

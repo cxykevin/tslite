@@ -3,6 +3,6 @@
 
 //go:build !ts_omit_exitnodehealth && !ts_omit_health && !ts_omit_useexitnode
 
-package tsnet
+package tslite
 
-import _ "tailscale.com/feature/exitnodehealth"
+import _ "github.com/cxykevin/tslite/internal/feature/exitnodehealth"

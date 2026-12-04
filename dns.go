@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-package tsnet
+package tslite
 
 import (
 	"context"
@@ -10,9 +10,9 @@ import (
 
 	dnsmessage "golang.org/x/net/dns/dnsmessage"
 
-	"tailscale.com/feature/buildfeatures"
-	"tailscale.com/types/netmap"
-	"tailscale.com/util/dnsname"
+	"github.com/cxykevin/tslite/internal/feature/buildfeatures"
+	"github.com/cxykevin/tslite/internal/types/netmap"
+	"github.com/cxykevin/tslite/internal/util/dnsname"
 )
 
 // LookupIP resolves host using the tailnet's DNS configuration: MagicDNS,

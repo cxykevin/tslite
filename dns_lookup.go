@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-package tsnet
+package tslite
 
 import (
 	"cmp"
@@ -16,8 +16,8 @@ import (
 
 	dnsmessage "golang.org/x/net/dns/dnsmessage"
 
-	"tailscale.com/types/netmap"
-	"tailscale.com/util/dnsname"
+	"github.com/cxykevin/tslite/internal/types/netmap"
+	"github.com/cxykevin/tslite/internal/util/dnsname"
 )
 
 // dnsResolver resolves addresses under the server's current tailnet DNS policy.
