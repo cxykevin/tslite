@@ -1,6 +1,3 @@
-# Upstream source checkout used only for analysis/forking.
-.upstream/
-
 # Local build artifacts.
 *.upx
 /tslite-v*
