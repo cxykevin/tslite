@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build !windows && ts_omit_unixsocketidentity
+//go:build !windows
 
 package ipnauth
 

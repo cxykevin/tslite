@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build !ts_omit_routecheck
+//go:build ignore
 
 // Package tsroutecheckjsonv0 provides types for unmarshalling the JSON output of the
 // "tailscale routecheck --json" command:

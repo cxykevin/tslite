@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build (linux || windows || darwin) && !ts_omit_cliconndiag
+//go:build ignore
 
 package cli
 

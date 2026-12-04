@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build !ts_omit_qrcodes
+//go:build ignore
 
 // Package qrcodes provides functions to render or format QR codes.
 package qrcodes

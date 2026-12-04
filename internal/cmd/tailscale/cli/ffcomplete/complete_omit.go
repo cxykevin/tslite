@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build go1.19 && ts_omit_completion
+//go:build go1.19
 
 package ffcomplete
 

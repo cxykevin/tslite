@@ -1,8 +1,6 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build ts_omit_serve
-
 // These are temporary (2025-09-13) stubs for when tailscaled is built with the
 // ts_omit_serve build tag, disabling serve.
 //

@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build go1.19 && !ts_omit_completion
+//go:build ignore
 
 // Package ffcomplete provides shell tab-completion of subcommands, flags and
 // arguments for Go programs written with [ffcli].
