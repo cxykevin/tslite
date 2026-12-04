@@ -16,6 +16,9 @@
 go get github.com/cxykevin/tslite
 ```
 
+模块完全自包含：`internal/` 已包含全部依赖，`go.mod` 不依赖 `tailscale.com`。
+仓库中的 `.upstream/` 只是上游源码参考，作为嵌套 module 不参与编译。
+
 ## 最小用法
 
 ```go

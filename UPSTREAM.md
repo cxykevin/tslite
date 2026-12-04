@@ -2,7 +2,8 @@
 
 - 上游仓库：`https://github.com/tailscale/tailscale`
 - 基线提交：`5ad3413af4fb992231d4b9f21abffce3a9e878ef`（2026-12-03）
-- 基线位置：`.upstream/tailscale`（不提交）
+- 基线位置：`.upstream/tailscale`（已入库，作为嵌套 Go module，不参与根模块编译）
+- 根模块完全自包含：`internal/` 已包含全部依赖，`go.mod` 不 require `tailscale.com`
 - 许可：BSD-3-Clause，见 `LICENSE` 与 `NOTICE`
 
 ## 包映射
@@ -14,7 +15,8 @@ tailscale.com/tsnet   ->  github.com/cxykevin/tslite        (根包 tslite)
 
 ## 同步流程
 
-1. `git -C .upstream/tailscale fetch && git -C .upstream/tailscale checkout <new-commit>`
+1. 在临时目录 `git clone https://github.com/tailscale/tailscale` 到新提交，
+   删除其 `.git` 后覆盖 `.upstream/tailscale`
 2. 运行 `python3 tools/fork.py` 重新拷贝依赖闭包并重写 import
 3. 运行 `python3 tools/fixbuildtags.py` 固化本项目的默认裁剪开关
 4. （如需）重新应用根包的 API 裁剪与文档修改
