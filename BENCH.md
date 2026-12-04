@@ -29,6 +29,7 @@ upx --best --lzma tslite-v0
 | Fork 基线 | 本仓库，254 包（未裁剪） | 22,986,912 B（21.92 MiB） | 6,726,460 B（6.42 MiB） | 100.0% |
 | buildfeatures 固化 | 68 个 feature 默认关闭（保留 oauth） | 21,278,880 B（20.29 MiB） | 6,289,908 B（6.00 MiB） | 93.5% |
 | 文件级 tag 固化 | 默认构建即裁剪版，无需 `-tags` | 18,243,744 B（17.40 MiB） | **5,320,360 B（5.07 MiB）** | 79.1% |
+| P2 API 裁剪 | 删 Funnel/Services/SSH/UDP/Loopback 等 | 18,235,552 B（17.39 MiB） | **5,318,484 B（5.07 MiB）** | 79.1% |
 
 - 符号裁剪 + `-trimpath` + `CGO_ENABLED=0`（未 UPX）：
   V0 从默认构建约 30 MiB 降到 21.7 MiB。

@@ -1,170 +1,52 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Package tsnet embeds a Tailscale node directly into a Go program,
-// allowing it to join a tailnet and accept or dial connections without
-// running a separate tailscaled daemon or requiring any system-level
-// configuration.
+// Package tslite embeds a Tailscale node in a Go program and is trimmed for
+// forwarding HTTP(S) services, including WebSocket upgrades.
 //
-// # Overview
-//
-// Normally, Tailscale runs as a background system service (tailscaled)
-// that manages a virtual network interface for the whole machine. tsnet
-// takes a different approach: it runs a fully self-contained Tailscale
-// node inside your process using a userspace TCP/IP stack (gVisor).
-// This means:
-//
-//   - No root privileges required.
-//   - No system daemons to install or manage.
-//   - Multiple independent Tailscale nodes can run within a single binary.
-//   - The node's [Tailscale identity] and state are stored in a directory you control.
-//
-// The core type is [Server], which represents one embedded Tailscale
-// node. Calling [Server.Listen] or [Server.Dial] routes traffic
-// exclusively over the tailnet. The standard library's [net.Listener]
-// and [net.Conn] interfaces are returned, so any existing Go HTTP
-// server, gRPC server, or other net-based code works without
-// modification.
+// It is a fork of tailscale.com/tsnet that keeps Server.Listen, Server.Dial,
+// Server.ListenTLS, Server.HTTPClient and Server.LocalClient, and removes
+// Funnel, Services, SSH, UDP listeners, Taildrop and control-to-node features.
 //
 // # Usage
 //
-//	import "tailscale.com/tsnet"
-//
-//	s := &tsnet.Server{
+//	s := &tslite.Server{
 //		Hostname: "my-service",
+//		Dir:      "/var/lib/my-service",
 //		AuthKey:  os.Getenv("TS_AUTHKEY"),
 //	}
 //	defer s.Close()
 //
-//	ln, err := s.Listen("tcp", ":80")
+//	ln, err := s.Listen("tcp", ":8080")
 //	if err != nil {
 //		log.Fatal(err)
 //	}
-//	log.Fatal(http.Serve(ln, myHandler))
-//
-// On first run, if no [Server.AuthKey] is provided and the node is not
-// already enrolled, the server logs an authentication URL. Open it in a
-// browser to add the node to your tailnet.
+//	log.Fatal(http.Serve(ln, handler))
 //
 // # Authentication
 //
-// A [Server] authenticates using, in order of precedence:
+// In order of precedence: Server.AuthKey, the TS_AUTHKEY and TS_AUTH_KEY
+// environment variables, an OAuth client secret (Server.ClientSecret or
+// TS_CLIENT_SECRET), the AuthURL callback, and an interactive login URL.
+// TSNET_FORCE_LOGIN=1 forces a new login even when state already exists.
 //
-//  1. [Server.AuthKey].
+// # HTTPS
 //
-//  2. The TS_AUTHKEY environment variable.
+// ListenTLS serves a certificate issued by Tailscale; MagicDNS and HTTPS must
+// be enabled in the admin console. ListenTLSConfig accepts a caller-provided
+// tls.Config and uses its certificate when one is present.
 //
-//  3. The TS_AUTH_KEY environment variable.
+// # Logging and state
 //
-//  4. An OAuth client secret ([Server.ClientSecret] or TS_CLIENT_SECRET),
-//     used to mint an auth key.
-//
-//  5. Workload identity federation ([Server.ClientID] plus
-//     [Server.IDToken] or [Server.Audience]). Available only if the
-//     program imports the feature:
-//
-//     import _ "tailscale.com/feature/identityfederation"
-//
-//     The feature is not linked by default to keep the AWS SDK and
-//     other cloud-provider dependencies out of programs that don't
-//     use workload identity federation.
-//
-//  6. An interactive login URL printed to [Server.UserLogf].
-//
-// If the node is already enrolled (state found in [Server.Store]), the
-// auth key is ignored unless TSNET_FORCE_LOGIN=1 is set.
-//
-// # Identifying callers
-//
-// Use the WhoIs method on the client returned by [Server.LocalClient]
-// to identify who is making a request:
-//
-//	lc, _ := srv.LocalClient()
-//	http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-//		who, err := lc.WhoIs(r.Context(), r.RemoteAddr)
-//		if err != nil {
-//			http.Error(w, err.Error(), 500)
-//			return
-//		}
-//		fmt.Fprintf(w, "Hello, %s!", who.UserProfile.LoginName)
-//	}))
-//
-// # Tailscale Funnel
-//
-// [Server.ListenFunnel] exposes your service on the public internet.
-// [Tailscale Funnel] currently supports TCP on ports 443, 8443, and
-// 10000. HTTPS must be enabled in the Tailscale admin console.
-//
-//	ln, err := srv.ListenFunnel("tcp", ":443")
-//	// ln is a TLS listener; connections can come from anywhere on the
-//	// internet as well as from your tailnet.
-//
-//	// To restrict to public traffic only:
-//	ln, err = srv.ListenFunnel("tcp", ":443", tsnet.FunnelOnly())
-//
-// # Tailscale Services
-//
-// [Server.ListenService] advertises the node as a host for a named
-// [Tailscale Service]. The node must use a tag-based identity. To
-// advertise multiple ports, call ListenService once per port.
-//
-//	srv.AdvertiseTags = []string{"tag:myservice"}
-//
-//	ln, err := srv.ListenService("svc:my-service", tsnet.ServiceModeHTTP{
-//		HTTPS: true,
-//		Port:  443,
-//	})
-//	log.Printf("Listening on https://%s", ln.FQDN)
-//
-// # Using an exit node
-//
-// A tsnet node can route its [Server.Dial] traffic to non-tailnet
-// addresses through an [exit node]. Select the exit node by setting the
-// ExitNodeID pref via [Server.LocalClient]:
-//
-//	lc, _ := srv.LocalClient()
-//	_, err := lc.EditPrefs(ctx, &ipn.MaskedPrefs{
-//		Prefs:         ipn.Prefs{ExitNodeID: "nodeid"},
-//		ExitNodeIDSet: true,
-//	})
-//
-// Dials of addresses outside the tailnet then go through the exit node.
-// Dials within the tailnet are unaffected.
-//
-// # DNS resolution
-//
-// [Server.Dial] and [Server.HTTPClient] resolve names using the tailnet's DNS
-// configuration first, falling back to the host resolver for names without a
-// configured upstream or local answer. [Server.LookupIP] provides direct lookups:
-//
-//	ips, err := srv.LookupIP(ctx, "ip", "db")
-//
-// # Running multiple nodes in one process
-//
-// Each [Server] instance is an independent node. Give each a unique
-// [Server.Dir] and [Server.Hostname]:
-//
-//	for _, name := range []string{"frontend", "backend"} {
-//		srv := &tsnet.Server{
-//			Hostname:  name,
-//			Dir:       filepath.Join(baseDir, name),
-//			AuthKey:   os.Getenv("TS_AUTHKEY"),
-//			Ephemeral: true,
-//		}
-//		srv.Start()
-//	}
-//
-// [Tailscale identity]: https://tailscale.com/docs/concepts/tailscale-identity
-// [exit node]: https://tailscale.com/docs/features/exit-nodes
-// [Tailscale Funnel]: https://tailscale.com/docs/features/tailscale-funnel
-// [Tailscale Service]: https://tailscale.com/docs/features/tailscale-services
+// SetLogger replaces logging (the default is logger.Logf); Logf and UserLogf
+// remain available for finer control. Server.Store is an injected
+// ipn.StateStore; when nil a file store under Dir is used. Dir defaults to
+// os.UserConfigDir()/tslite-<program name>.
 package tslite
 
 import (
 	"context"
-	crand "crypto/rand"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -182,16 +64,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tailscale/wireguard-go/tun"
 	"github.com/cxykevin/tslite/internal/client/local"
 	"github.com/cxykevin/tslite/internal/control/controlclient"
 	"github.com/cxykevin/tslite/internal/envknob"
-	"github.com/cxykevin/tslite/internal/feature"
 	"github.com/cxykevin/tslite/internal/feature/buildfeatures"
 	_ "github.com/cxykevin/tslite/internal/feature/condregister/oauthkey"
 	"github.com/cxykevin/tslite/internal/health"
 	"github.com/cxykevin/tslite/internal/hostinfo"
-	"github.com/cxykevin/tslite/internal/tsinternal/client/tailscale"
 	"github.com/cxykevin/tslite/internal/ipn"
 	"github.com/cxykevin/tslite/internal/ipn/ipnauth"
 	"github.com/cxykevin/tslite/internal/ipn/ipnlocal"
@@ -205,29 +84,25 @@ import (
 	"github.com/cxykevin/tslite/internal/net/memnet"
 	"github.com/cxykevin/tslite/internal/net/netmon"
 	"github.com/cxykevin/tslite/internal/net/netx"
-	"github.com/cxykevin/tslite/internal/net/proxymux"
-	"github.com/cxykevin/tslite/internal/net/socks5"
 	"github.com/cxykevin/tslite/internal/net/tsdial"
 	"github.com/cxykevin/tslite/internal/tailcfg"
-	"github.com/cxykevin/tslite/internal/tailcfg/peercap"
 	"github.com/cxykevin/tslite/internal/tsd"
+	"github.com/cxykevin/tslite/internal/tsinternal/client/tailscale"
 	"github.com/cxykevin/tslite/internal/types/bools"
 	"github.com/cxykevin/tslite/internal/types/lazy"
 	"github.com/cxykevin/tslite/internal/types/logger"
 	"github.com/cxykevin/tslite/internal/types/logid"
 	"github.com/cxykevin/tslite/internal/types/nettype"
-	"github.com/cxykevin/tslite/internal/types/views"
 	"github.com/cxykevin/tslite/internal/util/clientmetric"
-	"github.com/cxykevin/tslite/internal/util/mak"
-	"github.com/cxykevin/tslite/internal/util/set"
 	"github.com/cxykevin/tslite/internal/util/testenv"
 	"github.com/cxykevin/tslite/internal/wgengine"
 	"github.com/cxykevin/tslite/internal/wgengine/netstack"
+	"github.com/tailscale/wireguard-go/tun"
 )
 
 // errServerClosed is returned by [Server.Start] and the methods that call it
 // after a call to [Server.Close].
-var errServerClosed = errors.New("tsnet: Server closed")
+var errServerClosed = errors.New("tslite: Server closed")
 
 // Server is an embedded Tailscale server.
 //
@@ -266,8 +141,13 @@ type Server struct {
 
 	// Logf, if set is used for logs generated by the backend such as the
 	// LocalBackend and MagicSock. It is verbose and intended for debugging.
-	// If unset, logs are discarded.
+	// If unset, logger.Logf (log.Printf) is used.
 	Logf logger.Logf
+
+	// AuthURL, if non-nil, is called when the node requires interactive
+	// login. It is called once per distinct URL. If nil, the URL is passed
+	// to UserLogf (or log.Printf when that is nil).
+	AuthURL func(url string)
 
 	// Ephemeral, if true, specifies that the instance should register
 	// as an Ephemeral node (https://tailscale.com/s/ephemeral-nodes).
@@ -279,15 +159,6 @@ type Server struct {
 	// previously stored in Store), then this field is not
 	// used.
 	AuthKey string
-
-	// SSHAuthCallback is called for each new SSH session on listeners
-	// from [Server.ListenSSH]. It receives the peer's Tailscale
-	// identity, the same values as Session.Peer and
-	// Session.UserProfile. A session that it rejects is refused and is
-	// never yielded to Accept. If it is nil, every session from a peer
-	// that the tailnet ACL's TCP rules allow is accepted. See
-	// [SSHAuthCallback].
-	SSHAuthCallback SSHAuthCallback
 
 	// ClientSecret, if non-empty, is the OAuth client secret
 	// that will be used to generate authkeys via OAuth. It
@@ -337,10 +208,6 @@ type Server struct {
 	// network monitor, if available; otherwise host network dials fail.
 	SystemDial netx.DialFunc
 
-	// RunWebClient, if true, runs a client for managing this node over
-	// its Tailscale interface on port 5252.
-	RunWebClient bool
-
 	// Port is the UDP port to listen on for WireGuard and peer-to-peer
 	// traffic. If zero, a port is automatically selected. Leave this
 	// field at zero unless you know what you are doing.
@@ -384,9 +251,6 @@ type Server struct {
 	dnsRes              lazy.SyncValue[*dnsResolver] // lazily created by dnsResolver
 	rootPath            string                       // the state directory
 	hostname            string
-	proxyCred           string        // SOCKS5 proxy auth for loopbackListener
-	localAPICred        string        // basic auth password for loopbackListener
-	loopbackListener    net.Listener  // optional loopback for localapi and proxies
 	localAPIListener    net.Listener  // in-memory, used by localClient
 	localClient         *local.Client // in-memory
 	localAPIServer      *http.Server
@@ -394,27 +258,13 @@ type Server struct {
 	logbuffer           *filch.Filch
 	logtail             *logtail.Logger
 	logid               logid.PublicID
+	lastAuthURL         string
 
-	mu                  sync.Mutex
-	listeners           map[listenKey]*listener
-	nextEphemeralPort   uint16 // next port to try in ephemeral range; 0 means use ephemeralPortFirst
-	fallbackTCPHandlers set.HandleSet[FallbackTCPHandler]
-	dialer              *tsdial.Dialer
-	advertisedServices  map[tailcfg.ServiceName]int
+	mu                sync.Mutex
+	listeners         map[listenKey]*listener
+	nextEphemeralPort uint16 // next port to try in ephemeral range; 0 means use ephemeralPortFirst
+	dialer            *tsdial.Dialer
 }
-
-// FallbackTCPHandler describes the callback which
-// conditionally handles an incoming TCP flow for the
-// provided (src/port, dst/port) 4-tuple. These are registered
-// as handlers of last resort, and are called only if no
-// listener could handle the incoming flow.
-//
-// If the callback returns intercept=false, the flow is rejected.
-//
-// When intercept=true, the behavior depends on whether the returned handler
-// is non-nil: if nil, the connection is rejected. If non-nil, handler takes
-// over the TCP conn.
-type FallbackTCPHandler func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool)
 
 // Dial connects to the address on the tailnet.
 // It will start the server if it has not been started yet.
@@ -493,113 +343,6 @@ func (s *Server) LocalClient() (*local.Client, error) {
 		return nil, err
 	}
 	return s.localClient, nil
-}
-
-// TestHooks are hooks meant for internal-testing only; they're not stable
-// or documented, intentionally.
-var TestHooks testHooks
-
-type testHooks struct{}
-
-// LocalBackend returns the [ipnlocal.LocalBackend] backing s. It panics
-// outside of tests.
-func (testHooks) LocalBackend(s *Server) *ipnlocal.LocalBackend {
-	testenv.AssertInTest()
-	return s.lb
-}
-
-// Loopback starts a routing server on a loopback address.
-//
-// The server has multiple functions.
-//
-// It can be used as a SOCKS5 proxy onto the tailnet.
-// Authentication is required with the username "tsnet" and
-// the value of proxyCred used as the password.
-//
-// The HTTP server also serves out the "LocalAPI" on /localapi.
-// As the LocalAPI is powerful, access to endpoints requires BOTH passing a
-// "Sec-Tailscale: localapi" HTTP header and passing localAPICred as basic auth.
-//
-// If you only need to use the LocalAPI from Go, then prefer LocalClient
-// as it does not require communication via TCP.
-func (s *Server) Loopback() (addr string, proxyCred, localAPICred string, err error) {
-	if err := s.Start(); err != nil {
-		return "", "", "", err
-	}
-
-	if s.loopbackListener == nil {
-		var proxyCred [16]byte
-		if _, err := crand.Read(proxyCred[:]); err != nil {
-			return "", "", "", err
-		}
-		s.proxyCred = hex.EncodeToString(proxyCred[:])
-
-		var cred [16]byte
-		if _, err := crand.Read(cred[:]); err != nil {
-			return "", "", "", err
-		}
-		s.localAPICred = hex.EncodeToString(cred[:])
-
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return "", "", "", err
-		}
-		s.loopbackListener = ln
-
-		socksLn, httpLn := proxymux.SplitSOCKSAndHTTP(ln)
-
-		// TODO: add HTTP proxy support. Probably requires factoring
-		// out the CONNECT code from tailscaled/proxy.go that uses
-		// httputil.ReverseProxy and adding auth support.
-		go func() {
-			lah := localapi.NewHandler(localapi.HandlerConfig{
-				Actor:    ipnauth.Self,
-				Backend:  s.lb,
-				Logf:     s.logf,
-				LogID:    s.logid,
-				EventBus: s.sys.Bus.Get(),
-			})
-			lah.PermitWrite = true
-			lah.PermitRead = true
-			lah.RequiredPassword = s.localAPICred
-			h := &localSecHandler{h: lah, cred: s.localAPICred}
-
-			if err := http.Serve(httpLn, h); err != nil {
-				s.logf("localapi tcp serve error: %v", err)
-			}
-		}()
-		s5l := logger.WithPrefix(s.logf, "socks5: ")
-		s5s := &socks5.Server{
-			Logf:     s5l,
-			Dialer:   s.dialer.UserDial,
-			Username: "tsnet",
-			Password: s.proxyCred,
-		}
-		go func() {
-			s5l("SOCKS5 server exited: %v", s5s.Serve(socksLn))
-		}()
-	}
-
-	lbAddr := s.loopbackListener.Addr()
-	if lbAddr == nil {
-		// https://github.com/tailscale/tailscale/issues/7488
-		panic("loopbackListener has no Addr")
-	}
-	return lbAddr.String(), s.proxyCred, s.localAPICred, nil
-}
-
-type localSecHandler struct {
-	h    http.Handler
-	cred string
-}
-
-func (h *localSecHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Sec-Tailscale") != "localapi" {
-		w.WriteHeader(403)
-		io.WriteString(w, "missing 'Sec-Tailscale: localapi' header")
-		return
-	}
-	h.h.ServeHTTP(w, r)
 }
 
 // Start connects the server to the tailnet.
@@ -741,28 +484,6 @@ func (s *Server) checkTailnet(st *ipnstate.Status) error {
 	return nil
 }
 
-// Close stops the server.
-func (s *Server) Close() error {
-	s.startMu.Lock()
-	if s.closed {
-		s.startMu.Unlock()
-		return fmt.Errorf("tsnet: %w", net.ErrClosed)
-	}
-
-	s.closed = true
-	if s.shutdownCancel != nil {
-		s.shutdownCancel()
-	}
-	startDone := s.startDone
-	s.startMu.Unlock()
-
-	if startDone != nil {
-		<-startDone
-	}
-	s.close()
-	return nil
-}
-
 func (s *Server) close() {
 	// Close listeners under s.mu, then release before the heavy shutdown
 	// operations. We must not hold s.mu during netstack.Close, lb.Shutdown,
@@ -815,9 +536,6 @@ func (s *Server) close() {
 	}
 	if s.localAPIListener != nil {
 		s.localAPIListener.Close()
-	}
-	if s.loopbackListener != nil {
-		s.loopbackListener.Close()
 	}
 
 	wg.Wait()
@@ -970,7 +688,7 @@ func (s *Server) start() (reterr error) {
 		if err != nil {
 			return err
 		}
-		s.rootPath = filepath.Join(confDir, "tsnet-"+prog)
+		s.rootPath = filepath.Join(confDir, "tslite-"+prog)
 	}
 	if err := os.MkdirAll(s.rootPath, 0700); err != nil {
 		return err
@@ -1096,7 +814,6 @@ func (s *Server) start() (reterr error) {
 	if err != nil {
 		return fmt.Errorf("NewLocalBackend: %v", err)
 	}
-	lb.SetTCPHandlerForFunnelFlow(s.getTCPHandlerForFunnelFlow)
 	lb.SetVarRoot(s.rootPath)
 	if s.logtail != nil {
 		lb.SetLogUploader(s.logtail)
@@ -1111,7 +828,6 @@ func (s *Server) start() (reterr error) {
 	prefs.Hostname = s.hostname
 	prefs.WantRunning = true
 	prefs.ControlURL = s.getControlURL()
-	prefs.RunWebClient = s.RunWebClient
 	prefs.AdvertiseTags = s.AdvertiseTags
 	if s.Tailnet != "" {
 		prefs.Tailnet = "required:" + string(s.Tailnet)
@@ -1155,7 +871,6 @@ func (s *Server) start() (reterr error) {
 	s.localAPIListener = lal
 	s.localClient = &local.Client{Dial: lal.Dial}
 	s.localAPIServer = &http.Server{Handler: lah}
-	s.lb.ConfigureWebClient(s.localClient)
 	go func() {
 		if err := s.localAPIServer.Serve(lal); err != nil && err != http.ErrServerClosed {
 			s.logf("localapi serve error: %v", err)
@@ -1260,11 +975,26 @@ func (s *Server) logf(format string, a ...any) {
 	if s.logtail != nil {
 		s.logtail.Logf(format, a...)
 	}
-	if s.UserLogf != nil {
-		s.UserLogf(format, a...)
+	if s.Logf != nil {
+		s.Logf(format, a...)
 		return
 	}
 	log.Printf(format, a...)
+}
+
+// Logger is the logging interface accepted by [Server.SetLogger].
+type Logger interface {
+	Printf(format string, args ...any)
+}
+
+// SetLogger replaces both the verbose backend logger and the user-facing
+// logger. A nil logger is ignored.
+func (s *Server) SetLogger(l Logger) {
+	if l == nil {
+		return
+	}
+	s.Logf = l.Printf
+	s.UserLogf = l.Printf
 }
 
 // printAuthURLLoop loops once every few seconds while the server is still running and
@@ -1295,8 +1025,16 @@ func (s *Server) printAuthURLLoop() {
 			return
 		}
 		st := s.lb.StatusWithoutPeers()
-		if st.AuthURL != "" {
-			s.logf("To start this tsnet server, restart with TS_AUTHKEY set, or go to: %s", st.AuthURL)
+		if st.AuthURL != "" && st.AuthURL != s.lastAuthURL {
+			s.lastAuthURL = st.AuthURL
+			switch {
+			case s.AuthURL != nil:
+				s.AuthURL(st.AuthURL)
+			case s.UserLogf != nil:
+				s.UserLogf("To authenticate, visit: %s", st.AuthURL)
+			default:
+				log.Printf("To authenticate, visit: %s", st.AuthURL)
+			}
 		}
 		select {
 		case <-time.After(5 * time.Second):
@@ -1341,8 +1079,8 @@ func networkForFamily(netBase string, is6 bool) string {
 // for the local node (that is, a destination address of the IPv4 or
 // IPv6 address of this node) only. To listen for traffic on other addresses
 // such as those routed inbound via subnet routes, explicitly specify
-// the listening address or use RegisterFallbackTCPHandler.
-func (s *Server) listenerForDstAddr(netBase string, dst netip.AddrPort, funnel bool) (_ *listener, ok bool) {
+// the listening address.
+func (s *Server) listenerForDstAddr(netBase string, dst netip.AddrPort) (_ *listener, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -1351,7 +1089,7 @@ func (s *Server) listenerForDstAddr(netBase string, dst netip.AddrPort, funnel b
 		networkForFamily(netBase, dst.Addr().Is6()),
 		netBase,
 	} {
-		if ln, ok := s.listeners[listenKey{net, dst.Addr(), dst.Port(), funnel}]; ok {
+		if ln, ok := s.listeners[listenKey{net, dst.Addr(), dst.Port()}]; ok {
 			return ln, true
 		}
 	}
@@ -1363,7 +1101,7 @@ func (s *Server) listenerForDstAddr(netBase string, dst netip.AddrPort, funnel b
 			networkForFamily(netBase, dst.Addr().Is6()),
 			netBase,
 		} {
-			if ln, ok := s.listeners[listenKey{net, netip.Addr{}, dst.Port(), funnel}]; ok {
+			if ln, ok := s.listeners[listenKey{net, netip.Addr{}, dst.Port()}]; ok {
 				return ln, true
 			}
 		}
@@ -1372,45 +1110,16 @@ func (s *Server) listenerForDstAddr(netBase string, dst netip.AddrPort, funnel b
 	return nil, false
 }
 
-func (s *Server) getTCPHandlerForFunnelFlow(src netip.AddrPort, dstPort uint16) (handler func(net.Conn)) {
-	ipv4, ipv6 := s.TailscaleIPs()
-	var dst netip.AddrPort
-	if src.Addr().Is4() {
-		if !ipv4.IsValid() {
-			return nil
-		}
-		dst = netip.AddrPortFrom(ipv4, dstPort)
-	} else {
-		if !ipv6.IsValid() {
-			return nil
-		}
-		dst = netip.AddrPortFrom(ipv6, dstPort)
-	}
-	ln, ok := s.listenerForDstAddr("tcp", dst, true)
-	if !ok {
-		return nil
-	}
-	return ln.handle
-}
-
 func (s *Server) getTCPHandlerForFlow(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
-	ln, ok := s.listenerForDstAddr("tcp", dst, false)
+	ln, ok := s.listenerForDstAddr("tcp", dst)
 	if !ok {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		for _, handler := range s.fallbackTCPHandlers {
-			connHandler, intercept := handler(src, dst)
-			if intercept {
-				return connHandler, intercept
-			}
-		}
 		return nil, true // don't handle, don't forward to localhost
 	}
 	return ln.handle, true
 }
 
 func (s *Server) getUDPHandlerForFlow(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool) {
-	ln, ok := s.listenerForDstAddr("udp", dst, false)
+	ln, ok := s.listenerForDstAddr("udp", dst)
 	if !ok {
 		return nil, true // don't handle, don't forward to localhost
 	}
@@ -1424,740 +1133,58 @@ func (s *Server) getUDPHandlerForFlow(src, dst netip.AddrPort) (handler func(net
 // for the local node (that is, a destination address of the IPv4 or
 // IPv6 address of this node) only. To listen for traffic on other addresses
 // such as those routed inbound via subnet routes, explicitly specify
-// the listening address or use RegisterFallbackTCPHandler.
+// the listening address.
 func (s *Server) Listen(network, addr string) (net.Listener, error) {
 	return s.listen(network, addr, listenOnTailnet)
-}
-
-// SSHAuthCallback reports whether to accept a new SSH session from a
-// tailscale peer, on listeners from [Server.ListenSSH]. It is an
-// alias for ipnlocal.SSHAuthCallback, the type of
-// [Server.SSHAuthCallback].
-type SSHAuthCallback = ipnlocal.SSHAuthCallback
-
-// ListenSSH listens on the Tailscale network for SSH connections at the given
-// addr (e.g. ":2222"). The returned listener's Accept method yields net.Conn
-// values that are actually *tailssh.Session, providing access to the
-// connecting peer's Tailscale identity, PTY information, signals, and more.
-//
-// # Trust model
-//
-// The server enforces only the tailnet ACL's TCP rules. For any
-// further authorization, the application must use s.SSHAuthCallback, or
-// check each accepted session and close the unwanted ones.
-// SSHAuthCallback enables applications to reject sessions before they
-// are started.
-//
-// Each session is yielded as a net.Conn, with the peer's Tailscale
-// identity available as Session.Peer and Session.UserProfile. The
-// application decides what each session may do, including which local
-// user to run as, if any.
-//
-// # Timeouts and limits
-//
-// The server runs session channels only; it does not forward ports.
-//
-// TS_SSH_LOGIN_GRACE_TIME bounds the time between accepting a
-// connection and completing the handshake. The default is 120
-// seconds, matching sshd's LoginGraceTime.
-//
-// TS_SSH_IDLE_TIMEOUT bounds connections with no SSH traffic. Any
-// traffic on the connection resets the timer. Zero, the default,
-// applies no bound.
-//
-// Sessions accepted by the server wait for Accept in a bounded queue.
-// When the queue is full, the server refuses new sessions, so an
-// application that stops calling Accept parks only a bounded number of
-// sessions.
-//
-// # Basic usage
-//
-// Applications that need only a data stream can use the connections
-// as plain net.Conn (Read, Write, and Close). Applications that need
-// peer identity, PTY configuration, or signals should type-assert to
-// *tailssh.Session. On PTY sessions the server does not translate
-// "\n" to "\r\n", so Read and Write are binary safe.
-//
-// SSH support must be linked into the binary by importing
-// _ "tailscale.com/feature/ssh". Without that import, ListenSSH returns an
-// error.
-//
-// If s has not been started yet, it will be started.
-func (s *Server) ListenSSH(addr string) (net.Listener, error) {
-	rawLn, err := s.Listen("tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	sshLn, err := s.lb.ListenSSH(rawLn, s.SSHAuthCallback, s.logf)
-	if err != nil {
-		rawLn.Close()
-		return nil, err
-	}
-	return sshLn, nil
-}
-
-// ListenPacket announces on the Tailscale network.
-//
-// The network must be "udp", "udp4" or "udp6". The addr must be of the form
-// "ip:port" (or "[ip]:port") where ip is a valid IPv4 or IPv6 address
-// corresponding to "udp4" or "udp6" respectively. IP must be specified.
-//
-// If s has not been started yet, it will be started.
-func (s *Server) ListenPacket(network, addr string) (net.PacketConn, error) {
-	ap, err := resolveListenAddr(network, addr)
-	if err != nil {
-		return nil, err
-	}
-	if !ap.Addr().IsValid() {
-		return nil, fmt.Errorf("tsnet.ListenPacket(%q, %q): address must be a valid IP", network, addr)
-	}
-	if network == "udp" {
-		if ap.Addr().Is4() {
-			network = "udp4"
-		} else {
-			network = "udp6"
-		}
-	}
-	if err := s.Start(); err != nil {
-		return nil, err
-	}
-
-	// Create the gVisor PacketConn first so it can handle port 0 allocation.
-	pc, err := s.netstack.ListenPacket(network, ap.String())
-	if err != nil {
-		return nil, err
-	}
-
-	// If port 0 was requested, use the port gVisor assigned.
-	if ap.Port() == 0 {
-		if p := portFromAddr(pc.LocalAddr()); p != 0 {
-			ap = netip.AddrPortFrom(ap.Addr(), p)
-			addr = ap.String()
-		}
-	}
-
-	ln, err := s.registerListener(network, addr, ap, listenOnTailnet, nil)
-	if err != nil {
-		pc.Close()
-		return nil, err
-	}
-
-	return &udpPacketConn{
-		PacketConn: pc,
-		ln:         ln,
-	}, nil
-}
-
-// udpPacketConn wraps a net.PacketConn to unregister from s.listeners on Close.
-type udpPacketConn struct {
-	net.PacketConn
-	ln *listener
-}
-
-func (c *udpPacketConn) Close() error {
-	c.ln.Close()
-	return c.PacketConn.Close()
 }
 
 // ListenTLS announces only on the Tailscale network.
 // It returns a TLS listener wrapping the tsnet listener.
 // It will start the server if it has not been started yet.
 func (s *Server) ListenTLS(network, addr string) (net.Listener, error) {
+	return s.ListenTLSConfig(network, addr, nil)
+}
+
+// ListenTLSConfig is like [Server.ListenTLS], but uses conf when it already
+// provides a certificate (Certificates, GetCertificate or
+// GetConfigForClient). Otherwise a Tailscale-issued certificate is used,
+// which requires MagicDNS and HTTPS to be enabled in the admin console.
+func (s *Server) ListenTLSConfig(network, addr string, conf *tls.Config) (net.Listener, error) {
 	if network != "tcp" {
-		return nil, fmt.Errorf("ListenTLS(%q, %q): only tcp is supported", network, addr)
+		return nil, fmt.Errorf("ListenTLSConfig(%q, %q): only tcp is supported", network, addr)
 	}
-	ctx := context.Background()
-	st, err := s.Up(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if !st.CurrentTailnet.MagicDNSEnabled {
-		return nil, errors.New("tsnet: you must enable MagicDNS in the DNS page of the admin panel to proceed. See https://tailscale.com/s/https")
-	}
-	if len(st.CertDomains) == 0 {
-		return nil, errors.New("tsnet: you must enable HTTPS in the admin panel to proceed. See https://tailscale.com/s/https")
+	needCert := conf == nil || (conf.GetCertificate == nil && conf.GetConfigForClient == nil && len(conf.Certificates) == 0)
+	if needCert {
+		ctx := context.Background()
+		st, err := s.Up(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !st.CurrentTailnet.MagicDNSEnabled {
+			return nil, errors.New("tslite: enable MagicDNS in the admin console first, see https://tailscale.com/s/https")
+		}
+		if len(st.CertDomains) == 0 {
+			return nil, errors.New("tslite: enable HTTPS in the admin console first, see https://tailscale.com/s/https")
+		}
+		if conf == nil {
+			conf = &tls.Config{}
+		} else {
+			conf = conf.Clone()
+		}
+		conf.GetCertificate = s.getCert
 	}
 
 	ln, err := s.listen(network, addr, listenOnTailnet)
 	if err != nil {
 		return nil, err
 	}
-	return tls.NewListener(ln, &tls.Config{
-		GetCertificate: s.getCert,
-	}), nil
-}
-
-// RegisterFallbackTCPHandler registers a callback which will be called
-// to handle a TCP flow to this tsnet node, for which no listeners will handle.
-//
-// If multiple fallback handlers are registered, they will be called in an
-// undefined order. See FallbackTCPHandler for details on handling a flow.
-//
-// The returned function can be used to deregister this callback.
-func (s *Server) RegisterFallbackTCPHandler(cb FallbackTCPHandler) func() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	hnd := s.fallbackTCPHandlers.Add(cb)
-	return func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		delete(s.fallbackTCPHandlers, hnd)
-	}
-}
-
-// FunnelOption is an option passed to ListenFunnel to configure the listener.
-type FunnelOption interface {
-	funnelOption()
-}
-
-type funnelOnly struct{}
-
-func (funnelOnly) funnelOption() {}
-
-// FunnelOnly configures the listener to only respond to connections from Tailscale Funnel.
-// The local tailnet will not be able to connect to the listener.
-func FunnelOnly() FunnelOption { return funnelOnly{} }
-
-type funnelTLSConfig struct{ conf *tls.Config }
-
-func (f funnelTLSConfig) funnelOption() {}
-
-// FunnelTLSConfig configures the TLS configuration for [Server.ListenFunnel]
-//
-// This is rarely needed but can permit requiring client certificates, specific
-// ciphers suites, etc.
-//
-// The provided conf should at least be able to get a certificate, setting
-// GetCertificate, Certificates or GetConfigForClient appropriately.
-// The most common configuration is to set GetCertificate to
-// Server.LocalClient's GetCertificate method.
-//
-// Unless [FunnelOnly] is also used, the configuration is also used for
-// in-tailnet connections that don't arrive over Funnel.
-func FunnelTLSConfig(conf *tls.Config) FunnelOption {
-	return funnelTLSConfig{conf: conf}
-}
-
-// ListenFunnel announces on the public internet using Tailscale Funnel.
-//
-// It also by default listens on your local tailnet, so connections can
-// come from either inside or outside your network. To restrict connections
-// to be just from the internet, use the FunnelOnly option.
-//
-// Currently (2023-03-10), Funnel only supports TCP on ports 443, 8443, and 10000.
-// The supported host name is limited to that configured for the tsnet.Server.
-// As such, the standard way to create funnel is:
-//
-//	s.ListenFunnel("tcp", ":443")
-//
-// and the only other supported addrs currently are ":8443" and ":10000".
-//
-// It will start the server if it has not been started yet.
-func (s *Server) ListenFunnel(network, addr string, opts ...FunnelOption) (net.Listener, error) {
-	if !buildfeatures.HasServe {
-		return nil, feature.ErrUnavailable
-	}
-	if network != "tcp" {
-		return nil, fmt.Errorf("ListenFunnel(%q, %q): only tcp is supported", network, addr)
-	}
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	if host != "" {
-		return nil, fmt.Errorf("ListenFunnel(%q, %q): host must be empty", network, addr)
-	}
-	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
-		return nil, err
-	}
-
-	// Process, validate opts.
-	lnOn := listenOnBoth
-	var tlsConfig *tls.Config
-	for _, opt := range opts {
-		switch v := opt.(type) {
-		case funnelTLSConfig:
-			if v.conf == nil {
-				return nil, errors.New("invalid nil FunnelTLSConfig")
-			}
-			tlsConfig = v.conf
-		case funnelOnly:
-			lnOn = listenOnFunnel
-		default:
-			return nil, fmt.Errorf("unknown opts FunnelOption type %T", v)
-		}
-	}
-	if tlsConfig == nil {
-		tlsConfig = &tls.Config{GetCertificate: s.getCert}
-	}
-
-	ctx := context.Background()
-	st, err := s.Up(ctx)
-	if err != nil {
-		return nil, err
-	}
-	// TODO(sonia,tailscale/corp#10577): We may want to use the interactive enable
-	// flow here instead of CheckFunnelAccess to allow the user to turn on Funnel
-	// if not already on. Specifically when running from a terminal.
-	// See cli.serveEnv.verifyFunnelEnabled.
-	if err := ipn.CheckFunnelAccess(uint16(port), st.Self); err != nil {
-		return nil, err
-	}
-
-	lc := s.localClient
-
-	// May not have funnel enabled. Enable it.
-	srvConfig, err := lc.GetServeConfig(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if srvConfig == nil {
-		srvConfig = &ipn.ServeConfig{}
-	}
-	if len(st.CertDomains) == 0 {
-		return nil, errors.New("Funnel not available; HTTPS must be enabled. See https://tailscale.com/s/https")
-	}
-	domain := st.CertDomains[0]
-	hp := ipn.HostPort(domain + ":" + portStr)
-	var cleanupOnClose func() error
-	if !srvConfig.AllowFunnel[hp] {
-		mak.Set(&srvConfig.AllowFunnel, hp, true)
-		srvConfig.AllowFunnel[hp] = true
-		if err := lc.SetServeConfig(ctx, srvConfig); err != nil {
-			return nil, err
-		}
-		cleanupOnClose = func() error {
-			sc, err := lc.GetServeConfig(ctx)
-			if err != nil {
-				return fmt.Errorf("cleaning config changes: %w", err)
-			}
-			if sc.AllowFunnel != nil {
-				delete(sc.AllowFunnel, hp)
-			}
-			if err := lc.SetServeConfig(ctx, sc); err != nil {
-				return fmt.Errorf("cleaning config changes: %w", err)
-			}
-			return nil
-		}
-	}
-
-	// Start a funnel listener.
-	ln, err := s.listen(network, addr, lnOn)
-	if err != nil {
-		return nil, err
-	}
-	ln = &cleanupListener{Listener: ln, cleanup: cleanupOnClose}
-	return tls.NewListener(ln, tlsConfig), nil
-}
-
-// ServiceMode defines how a Service is run. Currently supported modes are:
-//   - [ServiceModeTCP]
-//   - [ServiceModeHTTP]
-//
-// For more information, see [Server.ListenService].
-type ServiceMode interface {
-	// network is the network this Service will advertise on. Per Go convention,
-	// this should be lowercase, e.g. 'tcp'.
-	network() string
-}
-
-// serviceModeWithPort is a convenience type to extract the port from
-// ServiceMode types which have one.
-type serviceModeWithPort interface {
-	ServiceMode
-	port() uint16
-}
-
-// ServiceModeTCP is used to configure a TCP Service via [Server.ListenService].
-type ServiceModeTCP struct {
-	// Port is the TCP port to advertise. If this Service needs to advertise
-	// multiple ports, call ListenService multiple times.
-	Port uint16
-
-	// TerminateTLS means that TLS connections will be terminated before being
-	// forwarded to the listener. In this case, the only server name indicator
-	// (SNI) permitted is the Service's fully-qualified domain name.
-	TerminateTLS bool
-
-	// PROXYProtocolVersion indicates whether to send a PROXY protocol header
-	// before forwarding the connection to the listener and which version of the
-	// protocol to use.
-	//
-	// For more information, see
-	// https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt
-	PROXYProtocolVersion int
-}
-
-func (ServiceModeTCP) network() string { return "tcp" }
-
-func (m ServiceModeTCP) port() uint16 { return m.Port }
-
-// ServiceModeHTTP is used to configure an HTTP Service via
-// [Server.ListenService].
-type ServiceModeHTTP struct {
-	// Port is the TCP port to advertise. If this Service needs to advertise
-	// multiple ports, call ListenService multiple times.
-	Port uint16
-
-	// HTTPS, if true, means that the listener should handle connections as
-	// HTTPS connections. In this case, the only server name indicator (SNI)
-	// permitted is the Service's fully-qualified domain name.
-	HTTPS bool
-
-	// AcceptAppCaps defines the app capabilities to forward to the server. The
-	// keys in this map are the mount points for each set of capabilities.
-	//
-	// By example,
-	//
-	//  AcceptAppCaps: map[string][]string{
-	// 	  "/":    {"example.com/cap/all-paths"},
-	// 	  "/foo": {"example.com/cap/all-paths", "example.com/cap/foo"},
-	//  }
-	//
-	// would forward example.com/cap/all-paths to all paths on the server and
-	// example.com/cap/foo only to paths beginning with /foo.
-	//
-	// For more information on app capabilities, see
-	// https://tailscale.com/kb/1537/grants-app-capabilities
-	AcceptAppCaps map[string][]string
-
-	// PROXYProtocolVersion indicates whether to send a PROXY protocol header
-	// before forwarding the connection to the listener and which version of the
-	// protocol to use.
-	//
-	// For more information, see
-	// https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt
-	PROXYProtocol int
-}
-
-func (ServiceModeHTTP) network() string { return "tcp" }
-
-func (m ServiceModeHTTP) port() uint16 { return m.Port }
-
-func (m ServiceModeHTTP) capsMap() map[string][]peercap.Cap {
-	capsMap := map[string][]peercap.Cap{}
-	for path, capNames := range m.AcceptAppCaps {
-		caps := make([]peercap.Cap, 0, len(capNames))
-		for _, c := range capNames {
-			caps = append(caps, peercap.Cap(c))
-		}
-		capsMap[path] = caps
-	}
-	return capsMap
-}
-
-// A ServiceListener is a network listener for a Tailscale Service. For more
-// information about Services, see
-// https://tailscale.com/kb/1552/tailscale-services
-type ServiceListener struct {
-	net.Listener
-	addr addr
-
-	// FQDN is the fully-qualifed domain name of this Service.
-	FQDN string
-
-	// Used by Close.
-	closeOnce sync.Once
-	closeErr  error               // written to during execution of closeOnce, read by Close()
-	s         *Server             // read and written to during execution of closeOnce
-	svcName   tailcfg.ServiceName // read during execution of closeOnce
-	mode      ServiceMode         // read during execution of closeOnce
-}
-
-// Addr returns the listener's network address. This will be the Service's
-// fully-qualified domain name (FQDN) and the port.
-//
-// A hostname is not truly a network address, but Services listen on multiple
-// addresses (the IPv4 and IPv6 virtual IPs).
-func (sl *ServiceListener) Addr() net.Addr {
-	return sl.addr
-}
-
-// cleanServeConfig cleans serve config changes made to support this listener.
-// This should only be called by Close.
-func (sl *ServiceListener) cleanServeConfig() error {
-	sc, etag, err := sl.s.lb.ServeConfigETag()
-	if err != nil {
-		return fmt.Errorf("fetching current config: %w", err)
-	}
-	if !sc.Valid() || !sc.Services().Contains(sl.svcName) {
-		return nil
-	}
-	srvConfig := sc.AsStruct()
-	svcConfig := srvConfig.Services[sl.svcName]
-	switch m := sl.mode.(type) {
-	case ServiceModeTCP:
-		delete(svcConfig.TCP, m.Port)
-	case ServiceModeHTTP:
-		hp := net.JoinHostPort(sl.FQDN, strconv.Itoa(int(m.Port)))
-		delete(svcConfig.Web, ipn.HostPort(hp))
-		delete(svcConfig.TCP, m.Port)
-	default:
-		return fmt.Errorf("unexpected ServiceMode %T", sl.mode)
-	}
-	if err := sl.s.lb.SetServeConfig(srvConfig, etag); err != nil {
-		return fmt.Errorf("setting config: %w", err)
-	}
-	return nil
-}
-
-// Close closes the listener and clears state related to hosting the Service.
-// Behavior is undefined after the [Server] has been closed.
-func (sl *ServiceListener) Close() error {
-	// We should only clean up state once. Otherwise we can stomp on state
-	// created by new listeners.
-	sl.closeOnce.Do(func() {
-		sl.s.mu.Lock()
-		defer sl.s.mu.Unlock()
-
-		// Two pieces of state we need to clear:
-		//  1. The Service advertisement pref
-		//  2. Artifacts in the serve config
-		// Then we can close the listener.
-
-		var adErr error
-		if err := sl.s.decrementServiceAdvertisementLocked(sl.svcName); err != nil {
-			adErr = fmt.Errorf("managing Service advertisements: %w", err)
-		}
-
-		var srvCfgErr error
-		if err := sl.cleanServeConfig(); err != nil {
-			srvCfgErr = fmt.Errorf("cleaning config changes: %w", err)
-		}
-
-		sl.closeErr = errors.Join(sl.Listener.Close(), adErr, srvCfgErr)
-	})
-	return sl.closeErr
-}
-
-// ErrUntaggedServiceHost is returned by ListenService when run on a node
-// without any ACL tags. A node must use a tag-based identity to act as a
-// Service host. For more information, see:
-// https://tailscale.com/kb/1552/tailscale-services#prerequisites
-var ErrUntaggedServiceHost = errors.New("service hosts must be tagged nodes")
-
-// advertiseService ensures the Service is advertised by this node.
-func (s *Server) advertiseService(name tailcfg.ServiceName) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	advertised := s.lb.Prefs().AdvertiseServices()
-	if !views.SliceContains(advertised, name.String()) {
-		newAdvertised := make([]string, 0, advertised.Len()+1)
-		newAdvertised = advertised.AppendTo(newAdvertised)
-		newAdvertised = append(newAdvertised, name.String())
-		_, err := s.lb.EditPrefs(&ipn.MaskedPrefs{
-			AdvertiseServicesSet: true,
-			Prefs: ipn.Prefs{
-				AdvertiseServices: newAdvertised,
-			},
-		})
-		if err != nil {
-			return err
-		}
-	}
-	mak.Set(&s.advertisedServices, name, s.advertisedServices[name]+1)
-	return nil
-}
-
-// decrementServiceAdvertisement decrements the count of listeners this node has
-// advertising the Service. Advertisement of the Service will be withdrawn if
-// the count hits zero. It is an error to call this function when the Service is
-// not being advertised by this node.
-func (s *Server) decrementServiceAdvertisementLocked(name tailcfg.ServiceName) error {
-	cleanAdvertisement := func() error {
-		delete(s.advertisedServices, name)
-		advertised := s.lb.Prefs().AdvertiseServices()
-		if !views.SliceContains(advertised, name.String()) {
-			return nil
-		}
-		newAdvertised := make([]string, 0, advertised.Len()-1)
-		for _, svc := range advertised.All() {
-			if svc == name.String() {
-				continue
-			}
-			newAdvertised = append(newAdvertised, svc)
-		}
-		_, err := s.lb.EditPrefs(&ipn.MaskedPrefs{
-			AdvertiseServicesSet: true,
-			Prefs: ipn.Prefs{
-				AdvertiseServices: newAdvertised,
-			},
-		})
-		return err
-	}
-
-	if s.advertisedServices[name] <= 0 {
-		advertisements := s.advertisedServices[name]
-		// We somehow mismatched increments and decrements. Clear current
-		// advertisements and surface the mismatch as an error.
-		return errors.Join(
-			cleanAdvertisement(),
-			fmt.Errorf("service decrement requested with %d advertisements", advertisements),
-		)
-	}
-	s.advertisedServices[name]--
-	if s.advertisedServices[name] > 0 {
-		// If there are still listeners advertising the Service, then there's
-		// nothing more for us to do.
-		return nil
-	}
-	return cleanAdvertisement()
-}
-
-// ListenService creates a network listener for a Tailscale Service. This will
-// advertise this node as hosting the Service. Note that:
-//   - Approval must still be granted by an admin or by ACL auto-approval rules.
-//   - Service hosts must be tagged nodes.
-//   - A valid Service host must advertise all ports defined for the Service.
-//
-// To advertise a Service with multiple ports, run ListenService multiple times.
-// For more information about Services, see
-// https://tailscale.com/kb/1552/tailscale-services
-//
-// This function will start the server if it is not already started.
-func (s *Server) ListenService(name string, mode ServiceMode) (*ServiceListener, error) {
-	if !buildfeatures.HasServe {
-		return nil, feature.ErrUnavailable
-	}
-	svcName := tailcfg.ServiceName(name)
-	if err := svcName.Validate(); err != nil {
-		return nil, err
-	}
-	if mode == nil {
-		return nil, errors.New("mode may not be nil")
-	}
-
-	// We collect cleanup tasks as we go and execute these on error. If we make
-	// it to the end we abandon these cleanup tasks by setting onError to nil.
-	var onError []func()
-	defer func() {
-		for _, f := range onError {
-			f()
-		}
-	}()
-
-	// TODO(hwh33,tailscale/corp#35859): support TUN mode
-
-	ctx := context.Background()
-	_, err := s.Up(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	st := s.lb.StatusWithoutPeers()
-	if st.Self.Tags == nil || st.Self.Tags.Len() == 0 {
-		return nil, ErrUntaggedServiceHost
-	}
-
-	if err := s.advertiseService(svcName); err != nil {
-		return nil, fmt.Errorf("advertising Service: %w", err)
-	}
-	onError = append(onError, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.decrementServiceAdvertisementLocked(svcName)
-	})
-
-	srvCfg := new(ipn.ServeConfig)
-	sc, srvCfgETag, err := s.lb.ServeConfigETag()
-	if err != nil {
-		return nil, fmt.Errorf("fetching current serve config: %w", err)
-	}
-	if sc.Valid() {
-		srvCfg = sc.AsStruct()
-	}
-
-	fqdn := svcName.WithoutPrefix() + "." + st.CurrentTailnet.MagicDNSSuffix
-
-	// svcAddr is used to implement Addr() on the returned listener.
-	svcAddr := addr{
-		network: mode.network(),
-		// A hostname is not a network address, but Services listen on
-		// multiple addresses (the IPv4 and IPv6 virtual IPs), and there's
-		// no clear winner here between the two. Therefore prefer the FQDN.
-		//
-		// In the case of TCP or HTTP Services, the port will be added below.
-		addr: fqdn,
-	}
-	if m, ok := mode.(serviceModeWithPort); ok {
-		if m.port() == 0 {
-			return nil, errors.New("must specify a port to advertise")
-		}
-		if svcCfg, ok := srvCfg.Services[svcName]; ok {
-			if _, handlerExists := svcCfg.TCP[m.port()]; handlerExists {
-				// We know that a handler must have been started in this runtime
-				// because serve config is reset on the first [Server.Up].
-				return nil, errors.New("a Service handler already exists for this port")
-			}
-		}
-		svcAddr.addr += ":" + strconv.Itoa(int(m.port()))
-	}
-
-	// Start listening on a local TCP socket.
-	ln, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		return nil, fmt.Errorf("starting local listener: %w", err)
-	}
-	onError = append(onError, func() { ln.Close() })
-
-	switch m := mode.(type) {
-	case ServiceModeTCP:
-		// Forward all connections from service-hostname:port to our socket.
-		srvCfg.SetTCPForwardingForService(
-			m.Port, ln.Addr().String(), m.TerminateTLS,
-			tailcfg.ServiceName(svcName), m.PROXYProtocolVersion, st.CurrentTailnet.MagicDNSSuffix)
-	case ServiceModeHTTP:
-		// For HTTP Services, proxy all connections to our socket.
-		mds := st.CurrentTailnet.MagicDNSSuffix
-		haveRootHandler := false
-		// We need to add a separate proxy for each mount point in the caps map.
-		for path, caps := range m.capsMap() {
-			if !strings.HasPrefix(path, "/") {
-				path = "/" + path
-			}
-			h := ipn.HTTPHandler{
-				AcceptAppCaps: caps,
-				Proxy:         ln.Addr().String(),
-			}
-			if path == "/" {
-				haveRootHandler = true
-			} else {
-				h.Proxy += path
-			}
-			srvCfg.SetWebHandler(&h, svcName.String(), m.Port, path, m.HTTPS, mds)
-		}
-		// We always need a root handler.
-		if !haveRootHandler {
-			h := ipn.HTTPHandler{Proxy: ln.Addr().String()}
-			srvCfg.SetWebHandler(&h, svcName.String(), m.Port, "/", m.HTTPS, mds)
-		}
-	default:
-		return nil, fmt.Errorf("unknown ServiceMode type %T", m)
-	}
-
-	if err := s.lb.SetServeConfig(srvCfg, srvCfgETag); err != nil {
-		return nil, err
-	}
-
-	onError = nil
-	return &ServiceListener{
-		Listener: ln,
-		FQDN:     fqdn,
-		addr:     svcAddr,
-		s:        s,
-		svcName:  svcName,
-		mode:     mode,
-	}, nil
+	return tls.NewListener(ln, conf), nil
 }
 
 type listenOn string
 
 const (
 	listenOnTailnet = listenOn("listen-on-tailnet")
-	listenOnFunnel  = listenOn("listen-on-funnel")
-	listenOnBoth    = listenOn("listen-on-both")
 )
 
 // resolveListenAddr resolves a network and address into a netip.AddrPort. The
@@ -2296,16 +1323,7 @@ func (s *Server) registerListener(network, addr string, host netip.AddrPort, lnO
 		addr = listenAddr(host)
 	}
 
-	var keys []listenKey
-	switch lnOn {
-	case listenOnTailnet:
-		keys = append(keys, listenKey{network, host.Addr(), host.Port(), false})
-	case listenOnFunnel:
-		keys = append(keys, listenKey{network, host.Addr(), host.Port(), true})
-	case listenOnBoth:
-		keys = append(keys, listenKey{network, host.Addr(), host.Port(), false})
-		keys = append(keys, listenKey{network, host.Addr(), host.Port(), true})
-	}
+	keys := []listenKey{{network, host.Addr(), host.Port()}}
 
 	for _, key := range keys {
 		if _, ok := s.listeners[key]; ok {
@@ -2356,19 +1374,8 @@ func (s *Server) allocEphemeralLocked(network string, host netip.Addr, lnOn list
 // portInUseLocked reports whether any listenKey for the given network, host,
 // port, and listenOn already exists in s.listeners.
 func (s *Server) portInUseLocked(network string, host netip.Addr, port uint16, lnOn listenOn) bool {
-	switch lnOn {
-	case listenOnTailnet:
-		_, ok := s.listeners[listenKey{network, host, port, false}]
-		return ok
-	case listenOnFunnel:
-		_, ok := s.listeners[listenKey{network, host, port, true}]
-		return ok
-	case listenOnBoth:
-		_, ok1 := s.listeners[listenKey{network, host, port, false}]
-		_, ok2 := s.listeners[listenKey{network, host, port, true}]
-		return ok1 || ok2
-	}
-	return false
+	_, ok := s.listeners[listenKey{network, host, port}]
+	return ok
 }
 
 // listenAddr formats host as a listen address string.
@@ -2394,53 +1401,13 @@ func portFromAddr(a net.Addr) uint16 {
 	return 0
 }
 
-// GetRootPath returns the root path of the tsnet server.
-// This is where the state file and other data is stored.
-func (s *Server) GetRootPath() string {
-	return s.rootPath
-}
-
-// CapturePcap can be called by the application code compiled with tsnet to save a pcap
-// of packets which the netstack within tsnet sees. This is expected to be useful during
-// debugging, probably not useful for production.
-//
-// Packets will be written to the pcap until the process exits. The pcap needs a Lua dissector
-// to be installed in Wireshark in order to decode properly: wgengine/capture/ts-dissector.lua
-// in this repository.
-// https://tailscale.com/docs/reference/troubleshooting/network-configuration/inspect-unencrypted-packets
-func (s *Server) CapturePcap(ctx context.Context, pcapFile string) error {
-	stream, err := s.localClient.StreamDebugCapture(ctx)
-	if err != nil {
-		return err
-	}
-
-	f, err := os.OpenFile(pcapFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
-		stream.Close()
-		return err
-	}
-
-	go func(stream io.ReadCloser, f *os.File) {
-		defer stream.Close()
-		defer f.Close()
-		_, _ = io.Copy(f, stream)
-	}(stream, f)
-
-	return nil
-}
-
 // Sys returns a handle to the Tailscale subsystems of this node.
 //
 // This is not a stable API, nor are the APIs of the returned subsystems.
-func (s *Server) Sys() *tsd.System {
-	return s.sys
-}
-
 type listenKey struct {
 	network string
 	host    netip.Addr // or zero value for unspecified
 	port    uint16
-	funnel  bool
 }
 
 type listener struct {
@@ -2467,22 +1434,6 @@ func (ln *listener) Accept() (net.Conn, error) {
 	case <-ln.closedc:
 		return nil, fmt.Errorf("tsnet: %w", net.ErrClosed)
 	}
-}
-
-func (ln *listener) Addr() net.Addr {
-	if ln.gonetLn != nil {
-		return ln.gonetLn.Addr()
-	}
-	return addr{
-		network: ln.keys[0].network,
-		addr:    ln.addr,
-	}
-}
-
-func (ln *listener) Close() error {
-	ln.s.mu.Lock()
-	defer ln.s.mu.Unlock()
-	return ln.closeLocked()
 }
 
 // closeLocked closes the listener.
@@ -2533,6 +1484,46 @@ type cleanupListener struct {
 	cleanupOnce sync.Once
 	cleanup     func() error // nil if unused
 }
+
+func (s *Server) Close() error {
+	s.startMu.Lock()
+	if s.closed {
+		s.startMu.Unlock()
+		return fmt.Errorf("tsnet: %w", net.ErrClosed)
+	}
+
+	s.closed = true
+	if s.shutdownCancel != nil {
+		s.shutdownCancel()
+	}
+	startDone := s.startDone
+	s.startMu.Unlock()
+
+	if startDone != nil {
+		<-startDone
+	}
+	s.close()
+	return nil
+}
+
+func (ln *listener) Addr() net.Addr {
+	if ln.gonetLn != nil {
+		return ln.gonetLn.Addr()
+	}
+	return addr{
+		network: ln.keys[0].network,
+		addr:    ln.addr,
+	}
+}
+
+func (ln *listener) Close() error {
+	ln.s.mu.Lock()
+	defer ln.s.mu.Unlock()
+	return ln.closeLocked()
+}
+
+// closeLocked closes the listener.
+// It must be called with ln.s.mu held.
 
 func (cl *cleanupListener) Close() error {
 	var cleanupErr error

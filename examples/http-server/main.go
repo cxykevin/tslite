@@ -51,6 +51,9 @@ func main() {
 		AuthKey:  envOr("TS_AUTHKEY", os.Getenv("TS_AUTH_KEY")),
 	}
 	srv.UserLogf = log.Printf
+	srv.AuthURL = func(url string) {
+		log.Printf("open this URL to authenticate the node: %s", url)
+	}
 	if *verbose {
 		srv.Logf = log.Printf
 	}
