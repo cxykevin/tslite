@@ -1,0 +1,13 @@
+tslite
+Copyright (c) 2026 cxykevin
+
+This product includes software derived from Tailscale Inc.'s tsnet package
+and related packages, which are licensed under the BSD 3-Clause License.
+See LICENSE for the full text.
+
+Upstream project: https://github.com/tailscale/tailscale
+Upstream commit:  5ad3413af4fb992231d4b9f21abffce3a9e878ef
+Upstream package: tailscale.com/tsnet
+
+tslite is an independent fork. It is not affiliated with, endorsed by, or
+sponsored by Tailscale Inc. "Tailscale" is a trademark of Tailscale Inc.

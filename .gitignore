@@ -1,0 +1,12 @@
+# Upstream source checkout used only for analysis/forking.
+.upstream/
+
+# Local build artifacts.
+*.upx
+/tslite-v*
+bench/server/server
+bench/server/*.test
+
+# Editor/OS noise.
+.DS_Store
+*.swp
