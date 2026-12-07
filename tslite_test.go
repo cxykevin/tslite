@@ -47,6 +47,26 @@ func TestListenTLSConfigRejectsNonTCP(t *testing.T) {
 	}
 }
 
+func TestTSLiteConfigDefaults(t *testing.T) {
+	var c TSLiteConfig
+	if got := c.userAgent(); got != "tslite" {
+		t.Errorf("userAgent() = %q, want tslite", got)
+	}
+	domains := c.trustedDomains()
+	if len(domains) != 2 || domains[0] != "tailscale.com" || domains[1] != "tailscale.io" {
+		t.Errorf("trustedDomains() = %v", domains)
+	}
+
+	c.UserAgent = "custom"
+	c.TrustedDomains = []string{"example.com"}
+	if got := c.userAgent(); got != "custom" {
+		t.Errorf("userAgent() = %q, want custom", got)
+	}
+	if got := c.trustedDomains(); len(got) != 1 || got[0] != "example.com" {
+		t.Errorf("trustedDomains() = %v", got)
+	}
+}
+
 func TestServerAuthURLField(t *testing.T) {
 	var got string
 	s := &Server{AuthURL: func(u string) { got = u }}

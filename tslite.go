@@ -81,6 +81,7 @@ import (
 	"github.com/cxykevin/tslite/internal/logpolicy"
 	"github.com/cxykevin/tslite/internal/logtail"
 	"github.com/cxykevin/tslite/internal/logtail/filch"
+	"github.com/cxykevin/tslite/internal/net/dnsfallback/fallbacknames"
 	"github.com/cxykevin/tslite/internal/net/memnet"
 	"github.com/cxykevin/tslite/internal/net/netmon"
 	"github.com/cxykevin/tslite/internal/net/netx"
@@ -107,6 +108,44 @@ var errServerClosed = errors.New("tslite: Server closed")
 // Server is an embedded Tailscale server.
 //
 // Its exported fields may be changed until the first method call.
+// TSLiteConfig holds settings specific to tslite that are not part of the
+// upstream tsnet API. The zero value preserves upstream behavior.
+type TSLiteConfig struct {
+	// UserAgent is the package name reported in hostinfo. Default "tslite".
+	UserAgent string
+
+	// TrustedDomains lists the DNS suffixes treated as control-plane domains
+	// for DERP bootstrap DNS and login URL validation.
+	// Default ["tailscale.com", "tailscale.io"].
+	TrustedDomains []string
+
+	// LoginURL is an additional trusted login host (for Headscale-style
+	// control servers). It does not change the control plane address.
+	LoginURL string
+
+	// DERPMap, when non-nil, overrides the DERP map received from the
+	// control plane.
+	DERPMap *tailcfg.DERPMap
+}
+
+const defaultUserAgent = "tslite"
+
+var defaultTrustedDomains = []string{"tailscale.com", "tailscale.io"}
+
+func (c TSLiteConfig) userAgent() string {
+	if c.UserAgent != "" {
+		return c.UserAgent
+	}
+	return defaultUserAgent
+}
+
+func (c TSLiteConfig) trustedDomains() []string {
+	if len(c.TrustedDomains) > 0 {
+		return c.TrustedDomains
+	}
+	return defaultTrustedDomains
+}
+
 type Server struct {
 	// Dir specifies the name of the directory to use for
 	// state. If empty, a directory is selected automatically
@@ -264,6 +303,9 @@ type Server struct {
 	listeners         map[listenKey]*listener
 	nextEphemeralPort uint16 // next port to try in ephemeral range; 0 means use ephemeralPortFirst
 	dialer            *tsdial.Dialer
+
+	// TSLite holds tslite-specific settings.
+	TSLite TSLiteConfig
 }
 
 // Dial connects to the address on the tailnet.
@@ -348,7 +390,8 @@ func (s *Server) LocalClient() (*local.Client, error) {
 // Start connects the server to the tailnet.
 // Optional: any calls to Dial/Listen will also call Start.
 func (s *Server) Start() error {
-	hostinfo.SetPackage("tsnet")
+	hostinfo.SetPackage(s.TSLite.userAgent())
+	fallbacknames.SetTrustedDomains(s.TSLite.trustedDomains())
 
 	s.startMu.Lock()
 	if s.closed {
@@ -821,6 +864,9 @@ func (s *Server) start() (reterr error) {
 	}
 	s.logf("tsnet starting with hostname %q, varRoot %q", s.hostname, s.rootPath)
 	s.lb = lb
+	lb.SetTrustedDomains(s.TSLite.trustedDomains())
+	lb.SetLoginURL(s.TSLite.LoginURL)
+	lb.SetDERPMap(s.TSLite.DERPMap)
 	if err := ns.Start(lb); err != nil {
 		return fmt.Errorf("failed to start netstack: %w", err)
 	}

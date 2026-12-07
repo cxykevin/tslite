@@ -14,18 +14,74 @@
 // See https://github.com/tailscale/tailscale/issues/21028.
 package fallbacknames
 
-import "strings"
+import (
+	"strings"
+	"sync/atomic"
+)
+
+// DefaultDomains are the suffixes treated as control-plane hostnames when
+// SetTrustedDomains has not been called.
+var DefaultDomains = []string{"tailscale.com", "tailscale.io"}
+
+var trustedDomains atomic.Value // []string
+
+// SetTrustedDomains configures the suffixes used by IsTailscaleHost.
+// An empty slice restores DefaultDomains.
+func SetTrustedDomains(domains []string) {
+	if len(domains) == 0 {
+		trustedDomains.Store([]string(nil))
+		return
+	}
+	cp := make([]string, 0, len(domains))
+	for _, d := range domains {
+		if d = normalizeSuffix(d); d != "" {
+			cp = append(cp, d)
+		}
+	}
+	trustedDomains.Store(cp)
+}
+
+// TrustedDomains returns the configured suffixes, or DefaultDomains.
+func TrustedDomains() []string {
+	if v, ok := trustedDomains.Load().([]string); ok && len(v) > 0 {
+		return v
+	}
+	return DefaultDomains
+}
 
 // IsTailscaleHost reports whether host is one of Tailscale's own hostnames,
 // the only names the DERP-based fallback DNS resolves.
 func IsTailscaleHost(host string) bool {
+	return IsTrustedHost(host, TrustedDomains())
+}
+
+// IsTrustedHost reports whether host is equal to or a subdomain of one of
+// domains. An empty domains slice means DefaultDomains.
+func IsTrustedHost(host string, domains []string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if !validHostname(host) {
 		return false
 	}
-	return host == "tailscale.com" ||
-		strings.HasSuffix(host, ".tailscale.com") ||
-		strings.HasSuffix(host, ".tailscale.io")
+	if len(domains) == 0 {
+		domains = DefaultDomains
+	}
+	for _, domain := range domains {
+		domain = normalizeSuffix(domain)
+		if domain == "" {
+			continue
+		}
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeSuffix(d string) string {
+	d = strings.ToLower(strings.TrimSpace(d))
+	d = strings.TrimPrefix(d, ".")
+	d = strings.TrimSuffix(d, ".")
+	return d
 }
 
 // validHostname reports whether host is made of non-empty dot-separated

@@ -31,10 +31,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gaissmai/bart"
-	"go4.org/mem"
-	"go4.org/netipx"
-	"golang.org/x/net/dns/dnsmessage"
 	"github.com/cxykevin/tslite/internal/client/tailscale/apitype"
 	"github.com/cxykevin/tslite/internal/control/controlclient"
 	"github.com/cxykevin/tslite/internal/control/controlknobs"
@@ -57,6 +53,7 @@ import (
 	"github.com/cxykevin/tslite/internal/net/dns"
 	"github.com/cxykevin/tslite/internal/net/dnscache"
 	"github.com/cxykevin/tslite/internal/net/dnsfallback"
+	"github.com/cxykevin/tslite/internal/net/dnsfallback/fallbacknames"
 	"github.com/cxykevin/tslite/internal/net/ipset"
 	"github.com/cxykevin/tslite/internal/net/netcheck"
 	"github.com/cxykevin/tslite/internal/net/netkernelconf"
@@ -110,6 +107,10 @@ import (
 	"github.com/cxykevin/tslite/internal/wgengine/magicsock"
 	"github.com/cxykevin/tslite/internal/wgengine/router"
 	"github.com/cxykevin/tslite/internal/wgengine/wgcfg"
+	"github.com/gaissmai/bart"
+	"go4.org/mem"
+	"go4.org/netipx"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 var controlDebugFlags = getControlDebugFlags()
@@ -276,8 +277,13 @@ type LocalBackend struct {
 	pushDeviceToken          syncs.AtomicValue[string]
 	backendLogID             logid.PublicID // or zero value if logging not in use
 	unregisterSysPolicyWatch func()
-	varRoot                  string // or empty if SetVarRoot never called
-	logFlushFunc             func() // or nil if SetLogFlusher wasn't called
+
+	// tslite-specific overrides. Set before Start; read while b.mu is held.
+	trustedDomains  []string
+	loginURLHost    string
+	derpMapOverride *tailcfg.DERPMap
+	varRoot         string // or empty if SetVarRoot never called
+	logFlushFunc    func() // or nil if SetLogFlusher wasn't called
 	// logUploader is the process-wide logtail logger for tailscaled's main
 	// log stream. Set via [LocalBackend.SetLogUploader]. May be nil.
 	logUploader *logtail.Logger
@@ -4701,6 +4707,37 @@ func (b *LocalBackend) validPopBrowserURL(urlStr string) bool {
 	return b.validPopBrowserURLLocked(urlStr)
 }
 
+// SetTrustedDomains sets the DNS suffixes accepted for control-plane login
+// redirects. An empty slice restores the upstream default
+// (tailscale.com, tailscale.io).
+func (b *LocalBackend) SetTrustedDomains(domains []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.trustedDomains = append([]string(nil), domains...)
+}
+
+// SetLoginURL trusts an additional login host (for Headscale-style control
+// servers) in addition to the configured trusted domains.
+func (b *LocalBackend) SetLoginURL(raw string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.loginURLHost = ""
+	if raw == "" {
+		return
+	}
+	if u, err := url.Parse(raw); err == nil {
+		b.loginURLHost = strings.ToLower(u.Hostname())
+	}
+}
+
+// SetDERPMap overrides the DERP map received from the control plane. A nil
+// map restores the control-plane-provided map.
+func (b *LocalBackend) SetDERPMap(dm *tailcfg.DERPMap) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.derpMapOverride = dm
+}
+
 // validPopBrowserURLLocked reports whether urlStr is a valid value for a
 // control server to send in a *URL field.
 //
@@ -4716,8 +4753,9 @@ func (b *LocalBackend) validPopBrowserURLLocked(urlStr string) bool {
 	serverURL := b.sanitizedPrefsLocked().ControlURLOrDefault(b.polc)
 	if ipn.IsLoginServerSynonym(serverURL) {
 		// When connected to the official Tailscale control plane, only allow
-		// URLs from tailscale.com or its subdomains.
-		if h := u.Hostname(); h != "tailscale.com" && !strings.HasSuffix(u.Hostname(), ".tailscale.com") {
+		// URLs from the configured trusted domains.
+		host := strings.ToLower(u.Hostname())
+		if !fallbacknames.IsTrustedHost(host, b.trustedDomains) && host != b.loginURLHost {
 			return false
 		}
 		// When using a different ControlURL, we cannot be sure what legitimate
@@ -7741,6 +7779,12 @@ func (b *LocalBackend) resolveExitNodeInPrefsLocked(prefs *ipn.Prefs) (changed b
 // received nm. If nm is nil, it resets all configuration as though
 // Tailscale is turned off.
 func (b *LocalBackend) setNetMapLocked(nm *netmap.NetworkMap) {
+	if b.derpMapOverride != nil && nm != nil {
+		nmCopy := *nm
+		nmCopy.DERPMap = b.derpMapOverride
+		nm = &nmCopy
+	}
+
 	// Cache any log-upload bearer token, then remove it from nm before any
 	// subsystem observes the netmap. The token must not be installed into
 	// the published map (status, WhoIs, SelfChange, the disk cache, or

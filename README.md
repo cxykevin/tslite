@@ -95,6 +95,29 @@ srv.Store = myStore                 // 实现 ipn.StateStore 即可
 - `Store` 为 nil 时使用 `Dir/tailscaled.state` 文件存储
 - `Dir` 默认为 `os.UserConfigDir()/tslite-<程序名>`
 
+## tslite 自有配置
+
+`Server.TSLite` 集中放置 tslite 专有配置，零值保持原有行为：
+
+```go
+srv := &tslite.Server{
+	Hostname:   "my-service",
+	ControlURL: "https://headscale.example.com",
+	AuthKey:    os.Getenv("TS_AUTHKEY"),
+	TSLite: tslite.TSLiteConfig{
+		UserAgent:      "my-service",                // hostinfo 上报包名，默认 "tslite"
+		TrustedDomains: []string{"example.com"},     // 默认 tailscale.com / tailscale.io
+		LoginURL:       "https://login.example.com", // 额外信任的登录主机
+		DERPMap:        myDERPMap,                   // 覆盖控制平面下发的 DERP map
+	},
+}
+```
+
+- `TrustedDomains`：同时作用于 DERP bootstrap DNS 和登录跳转 URL 校验，自建控制平面时填自己的域名。
+- `LoginURL`：只把该主机加入登录跳转白名单，不改变实际的 `ControlURL`。
+- `DERPMap`：完全自建 DERP 时注入，避免依赖控制平面下发。
+- `UserAgent`：会覆盖进程级的 hostinfo 包名，多个 `Server` 实例时应保持一致。
+
 ## 与 tsnet 的差异
 
 已删除：Funnel、Tailscale Services、SSH、UDP 监听、Taildrop、Taildrive、
