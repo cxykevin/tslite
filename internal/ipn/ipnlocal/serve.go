@@ -46,13 +46,11 @@ import (
 	"github.com/cxykevin/tslite/internal/tailcfg/peercap"
 	"github.com/cxykevin/tslite/internal/types/lazy"
 	"github.com/cxykevin/tslite/internal/types/logger"
-	"github.com/cxykevin/tslite/internal/types/nettype"
 	"github.com/cxykevin/tslite/internal/types/views"
 	"github.com/cxykevin/tslite/internal/util/backoff"
 	"github.com/cxykevin/tslite/internal/util/clientmetric"
 	"github.com/cxykevin/tslite/internal/util/ctxkey"
 	"github.com/cxykevin/tslite/internal/util/mak"
-	"github.com/cxykevin/tslite/internal/util/pipetcp"
 	"github.com/cxykevin/tslite/internal/util/slicesx"
 	"github.com/cxykevin/tslite/internal/util/usermetric"
 	"github.com/cxykevin/tslite/internal/version"
@@ -589,7 +587,7 @@ func (c *serviceMeteredConn) Write(p []byte) (int, error) {
 // and drain gracefully when a connection won't be reused, avoiding a truncating
 // RST on the final response.
 func (c *serviceMeteredConn) CloseWrite() error {
-	if cw, ok := c.Conn.(nettype.TCPWriteCloser); ok {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}
 	return nil
@@ -716,7 +714,7 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 			}
 			defer backConn.Close()
 			if sni := tcph.TerminateTLS(); sni != "" {
-				tlsConn := tls.Server(conn, b.serveTLSConfig(func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				conn = tls.Server(conn, b.serveTLSConfig(func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 					if cert, ok := b.getACMETLSALPNCert(hi); ok {
 						return cert, nil
 					}
@@ -732,25 +730,6 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 					}
 					return &cert, nil
 				}, nil))
-
-				// Normally, tlsConn would do the handshake on its own on the
-				// first call to Read or Write. However, before the handshake
-				// is done, [tls.Conn.CloseWrite] returns an error that the
-				// ability to CloseWrite is not ready *yet*. To be able
-				// to correctly handle half-closed connections, we need to
-				// be able to call CloseWrite, so handshaking early allows us
-				// to be confident that that ability will be available.
-				// The 90 second timeout allows for a minute worth of time
-				// to negotiate getting a TLS cert (see above), plus
-				// some extra.
-				ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-				err := tlsConn.HandshakeContext(ctx)
-				cancel()
-				if err != nil {
-					b.logf("localbackend: failed to finish TLS handshake for TCP proxy port %v (from %v) to %s: %v", dport, srcAddr, backDst, err)
-					return nil
-				}
-				conn = tlsConn
 			}
 
 			// Register the client's address so a loopback backend can WhoIs it.
@@ -838,15 +817,23 @@ func (b *LocalBackend) forwardTCPWithProxyProtocol(conn, backConn net.Conn, prox
 		}
 	}
 
-	if len(proxyHeader) > 0 {
-		if _, err := backConn.Write(proxyHeader); err != nil {
-			backConn.Close()
-			conn.Close()
-			return err
+	errc := make(chan error, 1)
+	go func() {
+		if len(proxyHeader) > 0 {
+			if _, err := backConn.Write(proxyHeader); err != nil {
+				errc <- err
+				backConn.Close()
+				return
+			}
 		}
-	}
-
-	return pipetcp.Pipe(backConn, conn)
+		_, err := io.Copy(backConn, conn)
+		errc <- err
+	}()
+	go func() {
+		_, err := io.Copy(conn, backConn)
+		errc <- err
+	}()
+	return <-errc
 }
 
 func (b *LocalBackend) getServeHandler(r *http.Request) (_ ipn.HTTPHandlerView, at string, ok bool) {

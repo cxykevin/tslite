@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -21,7 +20,7 @@ import (
 	"github.com/gaissmai/bart"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"go4.org/netipx"
+	"github.com/tailscale/wireguard-go/device"
 
 	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
@@ -1649,178 +1648,6 @@ func TestEngineReconfigOnStateChange(t *testing.T) {
 	}
 }
 
-func TestExpiredKeyLoggedInStatusDoesNotUnblockEngine(t *testing.T) {
-	connect := &ipn.MaskedPrefs{
-		WantRunning:    true,
-		WantRunningSet: true,
-	}
-
-	validNetmap := buildNetmapWithPeers(
-		makePeer(
-			1,
-			withName("self"),
-			withAddresses(netip.MustParsePrefix("100.64.1.1/32")),
-		),
-	)
-
-	lb, engine, cc := newLocalBackendWithMockEngineAndControl(t, false)
-
-	mustDo(t)(lb.Start(ipn.Options{}))
-	mustDo2(t)(lb.EditPrefs(connect))
-	cc().authenticated(validNetmap)
-
-	expiredNetmap := *validNetmap
-	expiredSelf := validNetmap.SelfNode.AsStruct()
-	expiredSelf.KeyExpiry = time.Now().Add(-time.Minute)
-	expiredNetmap.SelfNode = expiredSelf.View()
-
-	cc().send(sendOpt{nm: &expiredNetmap})
-
-	if got, want := lb.State(), ipn.NeedsLogin; got != want {
-		t.Fatalf("state after expiry = %v; want %v", got, want)
-	}
-	if got, want := lb.isEngineBlocked(), true; got != want {
-		t.Fatalf("engine blocked after expiry = %v; want %v", got, want)
-	}
-	addresses := engine.Config().Addresses
-	if got, want := len(addresses), 0; got != want {
-		t.Fatalf("engine address count after expiry = %d; want %d (addresses: %v)", got, want, addresses)
-	}
-
-	// A subsequent control status can still say LoggedIn even though the
-	// node key remains expired. This must not be treated as completed
-	// reauthentication, including when an interactive login is pending.
-	cc().sendAuthURL(&expiredNetmap)
-	cc().send(sendOpt{
-		loginFinished: true,
-		nm:            &expiredNetmap,
-	})
-
-	if got, want := lb.State(), ipn.NeedsLogin; got != want {
-		t.Errorf("state after stale LoggedIn status = %v; want %v", got, want)
-	}
-	if got, want := lb.isEngineBlocked(), true; got != want {
-		t.Errorf("engine blocked after stale LoggedIn status = %v; want %v", got, want)
-	}
-	addresses = engine.Config().Addresses
-	if got, want := len(addresses), 0; got != want {
-		t.Errorf("engine address count after stale LoggedIn status = %d; want %d (addresses: %v)", got, want, addresses)
-	}
-	lb.mu.Lock()
-	authURL := lb.authURL
-	lb.mu.Unlock()
-	if authURL == "" {
-		t.Error("stale LoggedIn status reset the pending auth URL")
-	}
-}
-
-func TestTimeJumpRechecksSelfKeyExpiry(t *testing.T) {
-	tests := []struct {
-		name           string
-		wakeAfter      time.Duration
-		wantReset      time.Duration // new duration of the expiry timer
-		wantState      ipn.State
-		wantBlocked    bool
-		wantConfigured bool
-	}{
-		{
-			name:           "before_expiry",
-			wakeAfter:      4 * time.Minute,
-			wantReset:      time.Minute + 10*time.Second,
-			wantState:      ipn.Running,
-			wantBlocked:    false,
-			wantConfigured: true,
-		},
-		{
-			name:           "after_expiry",
-			wakeAfter:      7 * time.Minute,
-			wantReset:      0,
-			wantState:      ipn.NeedsLogin,
-			wantBlocked:    true,
-			wantConfigured: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := qt.New(t)
-			now := time.Unix(1_800_000_000, 0)
-			clock := &expiryCallbackClock{now: now}
-
-			connect := &ipn.MaskedPrefs{
-				WantRunning:    true,
-				WantRunningSet: true,
-			}
-
-			self := makePeer(
-				1,
-				withName("self"),
-				withAddresses(netip.MustParsePrefix("100.64.1.1/32")),
-				func(n *tailcfg.Node) {
-					n.MachineAuthorized = true
-					n.KeyExpiry = now.Add(5 * time.Minute)
-				},
-			)
-			nm := buildNetmapWithPeers(self)
-
-			lb, engine, cc := newLocalBackendWithMockEngineAndControl(t, false)
-			lb.ForTest().SetClock(clock)
-
-			mustDo(t)(lb.Start(ipn.Options{}))
-			mustDo2(t)(lb.EditPrefs(connect))
-			cc().authenticated(nm)
-
-			// Give the fake engine a live DERP connection so the backend
-			// reaches Running before the simulated sleep.
-			lb.setWgengineStatus(&wgengine.Status{
-				DERPs: 1,
-				AsOf:  now,
-			}, nil)
-
-			if got, want := lb.State(), ipn.Running; got != want {
-				t.Fatalf("state before sleep = %v; want %v", got, want)
-			}
-
-			// Advance wall time without invoking the scheduled expiry
-			// callback, modeling a timer suspended while the machine sleeps.
-			clock.now = now.Add(tt.wakeAfter)
-
-			networkState := &netmon.State{}
-			delta, err := netmon.NewChangeDelta(
-				networkState,
-				networkState,
-				tt.wakeAfter,
-				true,
-			)
-			c.Assert(err, qt.IsNil)
-			c.Assert(delta.TimeJumped(), qt.Equals, true)
-			c.Assert(delta.RebindLikelyRequired, qt.Equals, false)
-
-			lb.linkChange(delta)
-
-			if got, want := clock.resets, []time.Duration{tt.wantReset}; !slices.Equal(got, want) {
-				t.Fatalf("expiry timer resets = %v; want %v", got, want)
-			}
-			if tt.wantReset == 0 {
-				// The rescheduled timer fires immediately.
-				clock.afterFunc()
-			}
-
-			if got, want := lb.State(), tt.wantState; got != want {
-				t.Errorf("state after wake = %v; want %v", got, want)
-			}
-			if got, want := lb.isEngineBlocked(), tt.wantBlocked; got != want {
-				t.Errorf("engine blocked after wake = %v; want %v", got, want)
-			}
-
-			cfg := engine.Config()
-			if got, want := cfg != nil && len(cfg.Addresses) != 0, tt.wantConfigured; got != want {
-				t.Errorf("engine configured after wake = %v; want %v", got, want)
-			}
-		})
-	}
-}
-
 // TestPeerConfigUpdatedOnPeerRouteDelta tests that a netmap delta that
 // changes a peer's allowed IPs is visible through the live per-peer
 // config source that LocalBackend installs on the engine.
@@ -1856,92 +1683,6 @@ func TestPeerConfigUpdatedOnPeerRouteDelta(t *testing.T) {
 	}
 	if !slices.Contains(ips, vipAddr) {
 		t.Fatalf("peer AllowedIPs = %v; want %v", ips, vipAddr)
-	}
-}
-
-// TestExitNodeLANRoutesOnLinkChange tests that the LAN routes in the router
-// config follow the device from one network to another while an exit node is
-// in use, whether or not LAN access is allowed.
-func TestExitNodeLANRoutesOnLinkChange(t *testing.T) {
-	oldLAN := netip.MustParsePrefix("192.168.1.0/24")
-	newLAN := netip.MustParsePrefix("192.168.2.0/24")
-
-	// setNetwork makes pfx the address of the device's only network interface,
-	// and returns the resulting interface state.
-	setNetwork := func(pfx netip.Prefix) *netmon.State {
-		iface := netmon.Interface{
-			Interface: &net.Interface{Index: 2, MTU: 1500, Name: "eth0", Flags: net.FlagUp | net.FlagRunning},
-			AltAddrs:  []net.Addr{netipx.PrefixIPNet(pfx)},
-		}
-		netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
-			return []netmon.Interface{iface}, nil
-		})
-		return &netmon.State{
-			Interface:             map[string]netmon.Interface{"eth0": iface},
-			InterfaceIPs:          map[string][]netip.Prefix{"eth0": {pfx}},
-			DefaultRouteInterface: "eth0",
-			HaveV4:                true,
-		}
-	}
-	t.Cleanup(func() { netmon.RegisterInterfaceGetter(nil) })
-
-	exitNode := makeExitNode(2, withName("exit-node"), withAddresses(netip.MustParsePrefix("100.64.1.2/32")))
-	nm := buildNetmapWithPeers(
-		makePeer(1, withName("node-1"), withAddresses(netip.MustParsePrefix("100.64.1.1/32"))),
-		exitNode,
-	)
-
-	for _, allowLANAccess := range []bool{false, true} {
-		t.Run(fmt.Sprintf("AllowLANAccess=%v", allowLANAccess), func(t *testing.T) {
-			// lanRoutes returns the routes that carry LAN traffic:
-			// around the tunnel if LAN access is allowed, and into it otherwise.
-			lanRoutes := func(cfg *router.Config) []netip.Prefix {
-				if allowLANAccess {
-					return cfg.LocalRoutes
-				}
-				return cfg.Routes
-			}
-
-			oldState := setNetwork(netip.PrefixFrom(oldLAN.Addr().Next(), oldLAN.Bits()))
-
-			lb, engine, cc := newLocalBackendWithMockEngineAndControl(t, false)
-			mustDo(t)(lb.Start(ipn.Options{}))
-			mustDo2(t)(lb.EditPrefs(&ipn.MaskedPrefs{
-				Prefs: ipn.Prefs{
-					WantRunning:            true,
-					ExitNodeID:             exitNode.StableID(),
-					ExitNodeAllowLANAccess: allowLANAccess,
-				},
-				WantRunningSet:            true,
-				ExitNodeIDSet:             true,
-				ExitNodeAllowLANAccessSet: true,
-			}))
-			cc().authenticated(nm)
-			waitForGoroutinesToStop(lb)
-
-			if routes := lanRoutes(engine.RouterConfig()); !slices.Contains(routes, oldLAN) {
-				t.Fatalf("routes before network change = %v; want %v included", routes, oldLAN)
-			}
-
-			newState := setNetwork(netip.PrefixFrom(newLAN.Addr().Next(), newLAN.Bits()))
-			delta, err := netmon.NewChangeDelta(oldState, newState, 0, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !delta.RebindLikelyRequired {
-				t.Fatal("test setup bug: network change is not a major one")
-			}
-			lb.linkChange(delta)
-			waitForGoroutinesToStop(lb)
-
-			routes := lanRoutes(engine.RouterConfig())
-			if !slices.Contains(routes, newLAN) {
-				t.Errorf("routes after network change = %v; want %v included", routes, newLAN)
-			}
-			if slices.Contains(routes, oldLAN) {
-				t.Errorf("routes after network change = %v; want %v removed", routes, oldLAN)
-			}
-		})
 	}
 }
 
@@ -2350,7 +2091,7 @@ func (e *mockEngine) syncedPeersSince(n int) []key.NodePublic {
 }
 
 func (e *mockEngine) MarkDevicePeerForHandshake(key.NodePublic) {}
-func (e *mockEngine) SetPeerSessionStateFunc(func(key.NodePublic, wgengine.PeerWireGuardState)) {
+func (e *mockEngine) SetPeerSessionStateFunc(func(key.NodePublic, device.PeerSessionInfo)) {
 }
 func (e *mockEngine) SetNetLogSource(wgengine.NetLogSource) {}
 func (e *mockEngine) SetPeerPriorityMessageOnEstablishmentFunc(fn func(key.NodePublic) (msg []byte)) {

@@ -88,11 +88,25 @@ def scan_imports(dirpath):
     return found
 
 
+def remap_internal(rel):
+    """Rename a nested upstream internal/ path to tsinternal/.
+
+    Go's internal-package rule only allows imports from the tree rooted at the
+    parent of "internal". The root tslite package lives above internal/, so a
+    forked path like internal/internal/client/tailscale would not be importable
+    from it. Upstream has this shape for tailscale.com/internal/...; rename the
+    nested element to tsinternal/ to keep the fork self-contained and legal.
+    """
+    if rel == "internal" or rel.startswith("internal/"):
+        return "tsinternal" + rel[len("internal"):]
+    return rel
+
+
 def dest_for(pkg):
     if pkg == "tailscale.com/tsnet":
         return ROOT
     rel = pkg[len("tailscale.com/"):]
-    return os.path.join(ROOT, "internal", *rel.split("/"))
+    return os.path.join(ROOT, "internal", *remap_internal(rel).split("/"))
 
 
 def rewrite_imports(path, pkg):
@@ -105,7 +119,7 @@ def rewrite_imports(path, pkg):
         target = m.group(1)
         if target == "tsnet":
             return '"%s"' % MODULE
-        return '"%s/internal/%s"' % (MODULE, target)
+        return '"%s/internal/%s"' % (MODULE, remap_internal(target))
 
     lines = src.splitlines(keepends=True)
     in_block = False

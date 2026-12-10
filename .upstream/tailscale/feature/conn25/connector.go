@@ -15,25 +15,15 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime"
 	"tailscale.com/types/logger"
-	"tailscale.com/types/views"
 )
 
 type appAddr struct {
-	app  string
-	addr netip.Addr
-	// ports are the protocol and port combinations the peer was permitted to
-	// reach through app at the moment it registered this mapping.
-	ports       views.Slice[tailcfg.ProtoPortRange]
+	app         string
+	addr        netip.Addr
 	expiryEntry *list.Element
 }
 
-func (c *connector) handleTransitIPRequest(
-	n tailcfg.NodeView,
-	peerV4 netip.Addr,
-	peerV6 netip.Addr,
-	tipr TransitIPRequest,
-	ports views.Slice[tailcfg.ProtoPortRange],
-) TransitIPResponse {
+func (c *connector) handleTransitIPRequest(n tailcfg.NodeView, peerV4 netip.Addr, peerV6 netip.Addr, tipr TransitIPRequest) TransitIPResponse {
 	if tipr.TransitIP.Is4() != tipr.DestinationIP.Is4() {
 		c.logf("[Unexpected] peer attempt to map a transit IP to dest IP did not have matching families: node: %s, tIPv4: %v dIPv4: %v",
 			n.StableID(), tipr.TransitIP.Is4(), tipr.DestinationIP.Is4())
@@ -87,7 +77,7 @@ func (c *connector) handleTransitIPRequest(
 		transitIP: tipr.TransitIP,
 		createdAt: c.clock.Now(),
 	})
-	peerMap[tipr.TransitIP] = appAddr{addr: tipr.DestinationIP, app: tipr.App, ports: ports, expiryEntry: elem}
+	peerMap[tipr.TransitIP] = appAddr{addr: tipr.DestinationIP, app: tipr.App, expiryEntry: elem}
 	return TransitIPResponse{}
 }
 
@@ -126,8 +116,7 @@ type transitIPExpiryEntry struct {
 func (c *connector) realIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	aa, ok := c.lookupAppAddrBySrcIPAndTransitIPLocked(srcIP, transitIP)
-	return aa.addr, ok
+	return c.lookupAddrBySrcIPAndTransitIPLocked(srcIP, transitIP)
 }
 
 // transitIPInPool reports whether tip is within the transit IP pool of its
@@ -160,56 +149,29 @@ func (c *connector) destinationInPools(dst netip.Addr) bool {
 	return (magic != nil && magic.Contains(dst)) || (transit != nil && transit.Contains(dst))
 }
 
-// linkLocalAllow returns true if the provided packet has a Dst that is in
+// packetFilterAllow returns true if the provided packet has a Src that is in
 // the configured transit IP range for this connector, false otherwise.
-//
-// It only exempts the packet from the filter's blanket drop of link-local
-// destinations; it does not accept it. Acceptance is
-// [connector.ingressAllow]'s decision, which a packet to a transit IP has to
-// get through either way.
-func (c *connector) linkLocalAllow(p packet.Parsed) (bool, string) {
-	if c.transitIPInPool(p.Dst.Addr()) {
-		return true, connectorTransitIPReason
+func (c *connector) packetFilterAllow(p packet.Parsed) (bool, string) {
+	ipSets := c.getIPSets()
+	if ipSets.v4Transit != nil && ipSets.v4Transit.Contains(p.Dst.Addr()) {
+		return true, packetFilterAllowReason
+	}
+	if ipSets.v6Transit != nil && ipSets.v6Transit.Contains(p.Dst.Addr()) {
+		return true, packetFilterAllowReason
 	}
 	return false, ""
 }
 
-// ingressAllow reports whether p, a packet arriving from a peer, may be
-// accepted by this connector. It may if p is addressed to an address in a
-// configured transit IP pool, carries a protocol the datapath can map, and
-// either the peer has no mapping registered for that address, or the grant it
-// registered the mapping under permits p's protocol and destination port.
-func (c *connector) ingressAllow(p packet.Parsed) (bool, string) {
-	// Drop if:
-	// - Datapath does not support the protocol. Admitting a protocol [isSupportedProtocol]
-	//   excludes would have datapath pass it through untouched, which
-	//   hands the host stack a packet addressed to something it has no route for.
-	// - Packet destination is not in transit IP pool
-	if !c.transitIPInPool(p.Dst.Addr()) || !isSupportedProtocol(p.IPProto) {
-		return false, ""
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	aa, ok := c.lookupAppAddrBySrcIPAndTransitIPLocked(p.Src.Addr(), p.Dst.Addr())
-	if !ok {
-		// Packets for an unregistered mapping are accepted here so that the datapath
-		// can drop them itself and answer with the TSMP message that prompts the
-		// client to re-register (see [datapathHandler.HandlePacketFromWireGuard]).
-		return true, connectorUnmappedReason
-	}
-	return protoPortRangesAllow(aa.ports, p)
-}
-
-// lookupAppAddrBySrcIPAndTransitIPLocked returns the mapping the peer at srcIP
-// registered for transitIP, or (zero, false) if it registered none.
-// c.mu must be held.
-func (c *connector) lookupAppAddrBySrcIPAndTransitIPLocked(srcIP, transitIP netip.Addr) (appAddr, bool) {
+// lookupAddrBySrcIPAndTransitIPLocked returns the real destination IP that the
+// peer at srcIP registered for transitIP, or (zero, false) if it registered
+// none. c.mu must be held.
+func (c *connector) lookupAddrBySrcIPAndTransitIPLocked(srcIP, transitIP netip.Addr) (netip.Addr, bool) {
 	m, ok := c.transitIPs[srcIP]
 	if !ok || m == nil {
-		return appAddr{}, false
+		return netip.Addr{}, false
 	}
 	v, ok := m[transitIP]
-	return v, ok
+	return v.addr, ok
 }
 
 // expireTransitIPs expires entries in the connector's transitIPs map that are

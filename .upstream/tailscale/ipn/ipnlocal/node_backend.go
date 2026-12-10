@@ -147,11 +147,8 @@ type nodeBackend struct {
 
 	// extraDNS stores DNS.ExtraRecords A/AAAA entries from the netmap
 	// (typically service VIPs pushed by control), keyed by canonicalized
-	// hostname (lowercase, no trailing dot). A name can have both an A
-	// and an AAAA record (e.g. a Service's IPv4 and IPv6 VIPs), so the
-	// value keeps all addresses in record order. Names under the
-	// MagicDNS suffix are also keyed by their short name.
-	extraDNS map[string][]netip.Addr
+	// hostname (lowercase, no trailing dot).
+	extraDNS map[string]netip.Addr
 
 	// userProfiles is the live set of user profiles, updated incrementally
 	// by mergeUserProfiles as deltas arrive. It parallels the peers map:
@@ -859,10 +856,7 @@ func (nb *nodeBackend) updateNodeByNameLocked() {
 		}
 	})
 
-	// Rebuild extraDNS from DNS.ExtraRecords (service VIPs, etc),
-	// keeping every address per name: a Service has both an A and an
-	// AAAA record under the same name, and dropping either would break
-	// dials of the other address family (issue #22261).
+	// Rebuild extraDNS from DNS.ExtraRecords (service VIPs, etc).
 	nb.extraDNS = nil
 	for _, rec := range nm.DNS.ExtraRecords {
 		if rec.Type != "" {
@@ -872,28 +866,7 @@ func (nb *nodeBackend) updateNodeByNameLocked() {
 		if err != nil {
 			continue
 		}
-		name := strings.ToLower(strings.TrimSuffix(rec.Name, "."))
-		mak.Set(&nb.extraDNS, name, append(nb.extraDNS[name], ip))
-	}
-
-	// Also index names under the MagicDNS suffix by their short name,
-	// as addNodeNameLocked does for nodes, so userspace dials of
-	// "svc" find "svc.tail-scale.ts.net" (issue #22778). A record
-	// whose name is literally the short name wins. Device names win
-	// over both, because resolveMagicDNS checks nodeByName first.
-	// Only single-label short names are added, so "a.b.tail-scale.ts.net"
-	// doesn't shadow a real "a.b".
-	suffix := nm.MagicDNSSuffix()
-	for _, rec := range nm.DNS.ExtraRecords {
-		name := strings.ToLower(strings.TrimSuffix(rec.Name, "."))
-		addrs, ok := nb.extraDNS[name]
-		if !ok || !dnsname.HasSuffix(name, suffix) {
-			continue
-		}
-		short := dnsname.TrimSuffix(name, suffix)
-		if _, ok := nb.extraDNS[short]; !ok && !strings.Contains(short, ".") {
-			nb.extraDNS[short] = addrs
-		}
+		mak.Set(&nb.extraDNS, strings.ToLower(strings.TrimSuffix(rec.Name, ".")), ip)
 	}
 }
 
@@ -907,14 +880,12 @@ func (nb *nodeBackend) NodeByName(hostname string) (_ tailcfg.NodeID, ok bool) {
 	return nid, ok
 }
 
-// ExtraDNSByName returns the IP addresses for a DNS.ExtraRecords entry
-// (e.g. service VIPs). A name with both A and AAAA records returns
-// both, in record order.
-func (nb *nodeBackend) ExtraDNSByName(hostname string) (_ []netip.Addr, ok bool) {
+// ExtraDNSByName returns the IP for a DNS.ExtraRecords entry (e.g. service VIPs).
+func (nb *nodeBackend) ExtraDNSByName(hostname string) (_ netip.Addr, ok bool) {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
-	addrs, ok := nb.extraDNS[hostname]
-	return addrs, ok
+	ip, ok := nb.extraDNS[hostname]
+	return ip, ok
 }
 
 func (nb *nodeBackend) updatePeersLocked() (res netmapResult) {

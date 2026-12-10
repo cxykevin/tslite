@@ -101,13 +101,6 @@ import (
 	"github.com/tailscale/wireguard-go/tun"
 )
 
-// errServerClosed is returned by [Server.Start] and the methods that call it
-// after a call to [Server.Close].
-var errServerClosed = errors.New("tslite: Server closed")
-
-// Server is an embedded Tailscale server.
-//
-// Its exported fields may be changed until the first method call.
 // TSLiteConfig holds settings specific to tslite that are not part of the
 // upstream tsnet API. The zero value preserves upstream behavior.
 type TSLiteConfig struct {
@@ -146,6 +139,9 @@ func (c TSLiteConfig) trustedDomains() []string {
 	return defaultTrustedDomains
 }
 
+// Server is an embedded Tailscale server.
+//
+// Its exported fields may be changed until the first method call.
 type Server struct {
 	// Dir specifies the name of the directory to use for
 	// state. If empty, a directory is selected automatically
@@ -258,31 +254,13 @@ type Server struct {
 	// that the control server will allow the node to adopt that tag.
 	AdvertiseTags []string
 
-	// Tailnet, if non-empty, is the only tailnet this Server may join.
-	// It is the tailnet's stable ID, as shown in the admin console and
-	// reported in [ipnstate.TailnetStatus.StableID].
-	//
-	// When the node registers, the control server refuses a login to any
-	// other tailnet. [Server.Up] also returns an error if the node is
-	// already logged in to a different tailnet, such as from state saved
-	// before Tailnet was set, or if the control server does not report
-	// which tailnet the node is in.
-	//
-	// This field must be set before calling Start.
-	Tailnet tailcfg.StableTailnetID
-
 	// Tun, if non-nil, specifies a custom tun.Device to use for packet I/O.
 	//
 	// This field must be set before calling Start.
 	Tun tun.Device
 
-	startMu        sync.Mutex // protects start, shutdown, and closed fields
-	startDone      chan struct{}
-	startErr       error
-	shutdownCtx    context.Context
-	shutdownCancel context.CancelFunc
-	closed         bool
-
+	initOnce            sync.Once
+	initErr             error
 	lb                  *ipnlocal.LocalBackend
 	sys                 *tsd.System
 	netstack            *netstack.Impl
@@ -290,6 +268,8 @@ type Server struct {
 	dnsRes              lazy.SyncValue[*dnsResolver] // lazily created by dnsResolver
 	rootPath            string                       // the state directory
 	hostname            string
+	shutdownCtx         context.Context
+	shutdownCancel      context.CancelFunc
 	localAPIListener    net.Listener  // in-memory, used by localClient
 	localClient         *local.Client // in-memory
 	localAPIServer      *http.Server
@@ -305,15 +285,13 @@ type Server struct {
 	dialer            *tsdial.Dialer
 
 	// TSLite holds tslite-specific settings.
-	TSLite TSLiteConfig
+	TSLite    TSLiteConfig
+	closeOnce sync.Once
 }
 
 // Dial connects to the address on the tailnet.
 // It will start the server if it has not been started yet.
 func (s *Server) Dial(ctx context.Context, network, address string) (net.Conn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	if err := s.Start(); err != nil {
 		return nil, err
 	}
@@ -392,53 +370,13 @@ func (s *Server) LocalClient() (*local.Client, error) {
 func (s *Server) Start() error {
 	hostinfo.SetPackage(s.TSLite.userAgent())
 	fallbacknames.SetTrustedDomains(s.TSLite.trustedDomains())
-
-	s.startMu.Lock()
-	if s.closed {
-		s.startMu.Unlock()
-		return errServerClosed
-	}
-
-	if s.startErr != nil {
-		s.startMu.Unlock()
-		return s.startErr
-	}
-
-	done := s.startDone
-	if done != nil { // wait for other Start to finish
-		s.startMu.Unlock()
-		<-done
-		return s.startErr
-	}
-	done = make(chan struct{})
-	s.startDone = done
-	defer close(done)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	s.shutdownCtx, s.shutdownCancel = ctx, cancel
-	s.startMu.Unlock()
-
-	err := s.start()
-	if err != nil {
-		err = fmt.Errorf("tsnet: %w", err)
-	} else if ctx.Err() != nil {
-		err = errServerClosed
-	}
-	if err != nil {
-		s.startMu.Lock()
-		s.startErr = err
-		s.startMu.Unlock()
-	}
-	return err
+	s.initOnce.Do(s.doInit)
+	return s.initErr
 }
 
 // Up connects the server to the tailnet and waits until it is running.
 // On success it returns the current status, including a Tailscale IP address.
 func (s *Server) Up(ctx context.Context) (*ipnstate.Status, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("tsnet.Up: %w", err)
-	}
-
 	lc, err := s.LocalClient() // calls Start
 	if err != nil {
 		return nil, fmt.Errorf("tsnet.Up: %w", err)
@@ -466,9 +404,6 @@ func (s *Server) Up(ctx context.Context) (*ipnstate.Status, error) {
 				}
 				if len(status.TailscaleIPs) == 0 {
 					return nil, errors.New("tsnet.Up: running, but no ip")
-				}
-				if err := s.checkTailnet(status); err != nil {
-					return nil, fmt.Errorf("tsnet.Up: %w", err)
 				}
 
 				// The first time Up is run, clear the persisted serve config
@@ -508,21 +443,17 @@ func (s *Server) Up(ctx context.Context) (*ipnstate.Status, error) {
 	}
 }
 
-// checkTailnet returns an error if [Server.Tailnet] is set and st does
-// not show the node in that tailnet.
-func (s *Server) checkTailnet(st *ipnstate.Status) error {
-	if s.Tailnet == "" {
-		return nil
-	}
-	var got tailcfg.StableTailnetID
-	if st.CurrentTailnet != nil {
-		got = st.CurrentTailnet.StableID
-	}
-	if got == "" {
-		return fmt.Errorf("control server did not report a tailnet ID; want tailnet %q", s.Tailnet)
-	}
-	if got != s.Tailnet {
-		return fmt.Errorf("node is in tailnet %q; want tailnet %q", got, s.Tailnet)
+// Close stops the server.
+//
+// It must not be called before or concurrently with Start.
+func (s *Server) Close() error {
+	didClose := false
+	s.closeOnce.Do(func() {
+		didClose = true
+		s.close()
+	})
+	if !didClose {
+		return fmt.Errorf("tsnet: %w", net.ErrClosed)
 	}
 	return nil
 }
@@ -566,11 +497,6 @@ func (s *Server) close() {
 	if s.lb != nil {
 		s.lb.Shutdown()
 	}
-	if s.sys != nil {
-		if eng, ok := s.sys.Engine.GetOK(); ok && eng != nil {
-			eng.Close()
-		}
-	}
 	if s.netMon != nil {
 		s.netMon.Close()
 	}
@@ -582,13 +508,22 @@ func (s *Server) close() {
 	}
 
 	wg.Wait()
-	// s.sys is only assigned partway through Start, so it is still nil if
-	// Start failed before that point, or if Close is called before Start.
+	// s.sys is only assigned partway through doInit, so it is still nil if
+	// Start failed before that point. Close is reachable in that state --
+	// Start is idempotent via initOnce and returns the stored initErr, so
+	// callers that `defer Close()` before checking the error land here.
 	// Use GetOK rather than Get so an unset Bus cannot panic either.
 	if s.sys != nil {
 		if bus, ok := s.sys.Bus.GetOK(); ok && bus != nil {
 			bus.Close()
 		}
+	}
+}
+
+func (s *Server) doInit() {
+	s.shutdownCtx, s.shutdownCancel = context.WithCancel(context.Background())
+	if err := s.start(); err != nil {
+		s.initErr = fmt.Errorf("tsnet: %w", err)
 	}
 }
 
@@ -682,11 +617,8 @@ func (s *Server) getAudience() string {
 }
 
 func (s *Server) start() (reterr error) {
-	defer func() {
-		if reterr != nil {
-			s.close()
-		}
-	}()
+	var closePool closeOnErrorPool
+	defer closePool.closeAllIfError(&reterr)
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -754,7 +686,7 @@ func (s *Server) start() (reterr error) {
 
 	sys := tsd.NewSystem()
 	s.sys = sys
-	if err := s.startLogger(sys.HealthTracker.Get(), tsLogf); err != nil {
+	if err := s.startLogger(&closePool, sys.HealthTracker.Get(), tsLogf); err != nil {
 		return err
 	}
 
@@ -762,6 +694,7 @@ func (s *Server) start() (reterr error) {
 	if err != nil {
 		return err
 	}
+	closePool.add(s.netMon)
 
 	s.dialer = &tsdial.Dialer{Logf: tsLogf} // mutated below (before used)
 	s.dialer.SetBus(sys.Bus.Get())
@@ -785,6 +718,7 @@ func (s *Server) start() (reterr error) {
 	if err != nil {
 		return err
 	}
+	closePool.add(s.dialer)
 	sys.Set(eng)
 	sys.HealthTracker.Get().SetMetricsRegistry(sys.UserMetricsRegistry())
 
@@ -870,14 +804,12 @@ func (s *Server) start() (reterr error) {
 	if err := ns.Start(lb); err != nil {
 		return fmt.Errorf("failed to start netstack: %w", err)
 	}
+	closePool.addFunc(func() { s.lb.Shutdown() })
 	prefs := ipn.NewPrefs()
 	prefs.Hostname = s.hostname
 	prefs.WantRunning = true
 	prefs.ControlURL = s.getControlURL()
 	prefs.AdvertiseTags = s.AdvertiseTags
-	if s.Tailnet != "" {
-		prefs.Tailnet = "required:" + string(s.Tailnet)
-	}
 	authKey, err := s.resolveAuthKey()
 	if err != nil {
 		return fmt.Errorf("error resolving auth key: %w", err)
@@ -922,6 +854,7 @@ func (s *Server) start() (reterr error) {
 			s.logf("localapi serve error: %v", err)
 		}
 	}()
+	closePool.add(s.localAPIListener)
 	return nil
 }
 
@@ -979,7 +912,7 @@ func (s *Server) resolveAuthKey() (string, error) {
 	return authKey, nil
 }
 
-func (s *Server) startLogger(health *health.Tracker, tsLogf logger.Logf) error {
+func (s *Server) startLogger(closePool *closeOnErrorPool, health *health.Tracker, tsLogf logger.Logf) error {
 	if !buildfeatures.HasLogTail || testenv.InTest() {
 		return nil
 	}
@@ -1003,6 +936,7 @@ func (s *Server) startLogger(health *health.Tracker, tsLogf logger.Logf) error {
 	if err != nil {
 		return fmt.Errorf("error creating filch: %w", err)
 	}
+	closePool.add(s.logbuffer)
 	c := logtail.Config{
 		Collection:   lpc.Collection,
 		PrivateID:    lpc.PrivateID,
@@ -1014,7 +948,20 @@ func (s *Server) startLogger(health *health.Tracker, tsLogf logger.Logf) error {
 		MetricsDelta: clientmetric.EncodeLogTailMetricsDelta,
 	}
 	s.logtail = logtail.NewLogger(c, tsLogf)
+	closePool.addFunc(func() { s.logtail.Shutdown(context.Background()) })
 	return nil
+}
+
+type closeOnErrorPool []func()
+
+func (p *closeOnErrorPool) add(c io.Closer)   { *p = append(*p, func() { c.Close() }) }
+func (p *closeOnErrorPool) addFunc(fn func()) { *p = append(*p, fn) }
+func (p closeOnErrorPool) closeAllIfError(errp *error) {
+	if *errp != nil {
+		for _, closeFn := range p {
+			closeFn()
+		}
+	}
 }
 
 func (s *Server) logf(format string, a ...any) {
@@ -1529,27 +1476,6 @@ type cleanupListener struct {
 	net.Listener
 	cleanupOnce sync.Once
 	cleanup     func() error // nil if unused
-}
-
-func (s *Server) Close() error {
-	s.startMu.Lock()
-	if s.closed {
-		s.startMu.Unlock()
-		return fmt.Errorf("tsnet: %w", net.ErrClosed)
-	}
-
-	s.closed = true
-	if s.shutdownCancel != nil {
-		s.shutdownCancel()
-	}
-	startDone := s.startDone
-	s.startMu.Unlock()
-
-	if startDone != nil {
-		<-startDone
-	}
-	s.close()
-	return nil
 }
 
 func (ln *listener) Addr() net.Addr {

@@ -22,15 +22,12 @@ var _ netx.Network = (*Network)(nil)
 // Network implements [Network] using an in-memory network, usually
 // used for testing.
 //
-// It supports TCP (Listen and Dial) and UDP (ListenPacket).
+// As of 2025-04-08, it only supports TCP.
 //
 // Its zero value is a valid [netx.Network] implementation.
 type Network struct {
-	mu     syncs.Mutex
-	lns    map[string]*Listener           // address -> listener
-	pconns map[netip.AddrPort]*packetConn // UDP sockets by local address
-
-	nextUDPPort int // next ephemeral UDP port to try, minus firstEphemeralPort
+	mu  syncs.Mutex
+	lns map[string]*Listener // address -> listener
 }
 
 func (m *Network) Listen(network, address string) (net.Listener, error) {
@@ -51,7 +48,7 @@ func (m *Network) Listen(network, address string) (net.Listener, error) {
 	port := ap.Port()
 	for {
 		if port == 0 {
-			port = firstEphemeralPort
+			port = 33000
 		}
 		key := net.JoinHostPort(ap.Addr().String(), fmt.Sprint(port))
 		_, ok := m.lns[key]

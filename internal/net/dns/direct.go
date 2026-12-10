@@ -269,29 +269,19 @@ func (m *directManager) restoreBackup() (restored bool, err error) {
 }
 
 // rename tries to rename old to new using m.fs.Rename, and falls back
-// to hand-copying bytes and truncating old if that fails. When new is
-// /etc/resolv.conf, it restores the file's SELinux label afterwards.
-func (m *directManager) rename(old, new string) error {
-	if err := m.renameOrCopy(old, new); err != nil {
-		return err
-	}
-	if new == resolvConf {
-		m.relabel(resolvConf)
-	}
-	return nil
-}
-
-// renameOrCopy renames old to new using m.fs.Rename, and falls back
 // to hand-copying bytes and truncating old if that fails.
 //
 // This is a workaround to /etc/resolv.conf being a bind-mounted file
-// in some container environments, which cannot be moved elsewhere in
+// some container environments, which cannot be moved elsewhere in
 // /etc (because that would be a cross-filesystem move) or deleted
 // (because that would break the bind in surprising ways).
-func (m *directManager) renameOrCopy(old, new string) error {
+func (m *directManager) rename(old, new string) error {
 	if !m.renameBroken {
 		err := m.fs.Rename(old, new)
 		if err == nil {
+			if new == resolvConf {
+				m.relabelResolvConf()
+			}
 			return nil
 		}
 		if runtime.GOOS == "linux" && distro.Get() == distro.Synology {
@@ -324,27 +314,20 @@ func (m *directManager) renameOrCopy(old, new string) error {
 			return fmt.Errorf("remove of %q failed (%w) and so did truncate: %v", old, err, err2)
 		}
 	}
+	if new == resolvConf {
+		m.relabelResolvConf()
+	}
 	return nil
 }
 
 var restoreconPath lazy.SyncValue[string] // path to restorecon, or "" if absent
 
-// relabel restores the policy-default SELinux context on name.
+// relabelResolvConf restores the policy-default SELinux context on
+// /etc/resolv.conf. Best effort: only runs when SELinux is enforcing. See:
 //
-// name must be /etc/resolv.conf or a temp file beside it named
-// /etc/resolv.conf.*. Any other name is ignored. The targeted policy's
-// file-context rule for /etc/resolv\.conf.* covers both, so the temp
-// file gets net_conf_t and keeps it through rename(2).
-//
-// Best effort: only runs when SELinux is enforcing. See:
-//
-//	https://github.com/tailscale/tailscale/issues/20149
-//	https://github.com/tailscale/tailscale/issues/22418
-func (m *directManager) relabel(name string) {
+//	https://github.com/tailscale/tailscale/issues/20149.
+func (m *directManager) relabelResolvConf() {
 	if runtime.GOOS != "linux" {
-		return
-	}
-	if name != resolvConf && !strings.HasPrefix(name, resolvConf+".") {
 		return
 	}
 	restorecon := restoreconPath.Get(func() string {
@@ -364,7 +347,7 @@ func (m *directManager) relabel(name string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	// m.fs may be rooted at a test prefix; restorecon needs the real path.
-	actualPath := m.fs.ActualPath(name)
+	actualPath := m.fs.ActualPath(resolvConf)
 	if out, err := exec.CommandContext(ctx, restorecon, actualPath).CombinedOutput(); err != nil {
 		m.logf("dns: restorecon of %q failed: %v, output: %s", actualPath, err, bytes.TrimSpace(out))
 		m.health.SetUnhealthy(selinuxRelabelWarnable, nil)
@@ -635,10 +618,6 @@ func (m *directManager) Close() error {
 	return nil
 }
 
-// atomicWriteFile writes data to a temp file beside filename and renames
-// it into place. When filename is /etc/resolv.conf, it restores the temp
-// file's SELinux label before the rename, so the new /etc/resolv.conf
-// never appears with the generic etc_t label.
 func (m *directManager) atomicWriteFile(fs wholeFileFS, filename string, data []byte, perm os.FileMode) error {
 	var randBytes [12]byte
 	if _, err := rand.Read(randBytes[:]); err != nil {
@@ -658,9 +637,6 @@ func (m *directManager) atomicWriteFile(fs wholeFileFS, filename string, data []
 	if err := fs.Chmod(tmpName, perm); err != nil {
 		return fmt.Errorf("atomicWriteFile: Chmod: %w", err)
 	}
-	// relabel ignores names that are not /etc/resolv.conf or a temp
-	// file beside it, so this is a no-op for any other filename.
-	m.relabel(tmpName)
 
 	return m.rename(tmpName, filename)
 }

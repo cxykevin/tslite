@@ -41,7 +41,6 @@ import (
 	"github.com/cxykevin/tslite/internal/net/neterror"
 	"github.com/cxykevin/tslite/internal/net/netmon"
 	"github.com/cxykevin/tslite/internal/net/netns"
-	"github.com/cxykevin/tslite/internal/net/netx"
 	"github.com/cxykevin/tslite/internal/net/packet"
 	"github.com/cxykevin/tslite/internal/net/ping"
 	"github.com/cxykevin/tslite/internal/net/portmapper/portmappertype"
@@ -167,7 +166,6 @@ type Conn struct {
 	derpActiveFunc         func()
 	idleFunc               func() time.Duration // nil means unknown
 	testOnlyPacketListener nettype.PacketListener
-	testOnlyDERPDialer     netx.DialFunc                                           // or nil
 	onDERPRecv             func(tailcfg.DERPRegionID, key.NodePublic, []byte) bool // or nil, see Options.OnDERPRecv
 	netMon                 *netmon.Monitor                                         // must be non-nil
 	health                 *health.Tracker                                         // or nil
@@ -221,7 +219,6 @@ type Conn struct {
 	bind *connBind
 
 	// cloudInfo is used to query cloud metadata services.
-	// It's nil if disabled; see Options.TestOnlyPacketListener.
 	cloudInfo *cloudinfo.CloudInfo
 
 	// ============================================================
@@ -494,17 +491,7 @@ type Options struct {
 
 	// TestOnlyPacketListener optionally specifies how to create PacketConns.
 	// Only used by tests.
-	//
-	// If set, the portmapper and cloud metadata lookups are disabled,
-	// as the router and cloud instance they would talk to are on the
-	// real network, not the one the PacketConns are on.
 	TestOnlyPacketListener nettype.PacketListener
-
-	// TestOnlyDERPDialer optionally specifies how to dial the TCP
-	// connections to DERP servers. Only used by tests, such as to run
-	// DERP over an in-memory network with [TestOnlyPacketListener].
-	// See [derphttp.Client.SetURLDialer].
-	TestOnlyDERPDialer netx.DialFunc
 
 	// NetMon is the network monitor to use.
 	// It must be non-nil.
@@ -691,10 +678,6 @@ func NewConn(opts Options) (*Conn, error) {
 	c.derpActiveFunc = opts.derpActiveFunc()
 	c.idleFunc = opts.IdleFunc
 	c.testOnlyPacketListener = opts.TestOnlyPacketListener
-	c.testOnlyDERPDialer = opts.TestOnlyDERPDialer
-	if opts.TestOnlyPacketListener != nil {
-		c.cloudInfo = nil
-	}
 	c.onDERPRecv = opts.OnDERPRecv
 
 	// Set up publishers and subscribers. Subscribe calls must return before
@@ -716,7 +699,7 @@ func NewConn(opts Options) (*Conn, error) {
 
 	// Don't log the same log messages possibly every few seconds in our
 	// portmapper.
-	if buildfeatures.HasPortMapper && !opts.DisablePortMapper && opts.TestOnlyPacketListener == nil {
+	if buildfeatures.HasPortMapper && !opts.DisablePortMapper {
 		portmapperLogf := logger.WithPrefix(c.logf, "portmapper: ")
 		portmapperLogf = netmon.LinkChangeLogLimiter(c.connCtx, portmapperLogf, opts.NetMon)
 		var disableUPnP func() bool
@@ -1401,10 +1384,7 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// If we're on a cloud instance, we might have a public IPv4 or IPv6
 	// address that we can be reached at. Find those, if they exist, and
 	// add them.
-	if c.cloudInfo == nil {
-		// Omitted from the build, or disabled by
-		// Options.TestOnlyPacketListener.
-	} else if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
+	if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
 		var port4, port6 uint16
 		if addr := c.pconn4.LocalAddr(); addr != nil {
 			port4 = uint16(addr.Port)
@@ -3285,30 +3265,23 @@ func (c *Conn) updateNodes(self tailcfg.NodeView, peers []tailcfg.NodeView) (pee
 
 	entriesPerBuffer := debugRingBufferSize(len(peers))
 
+	// Build the new peer map while upserting each peer.
 	newPeers := make(map[tailcfg.NodeID]tailcfg.NodeView, len(peers))
 	for _, n := range peers {
 		newPeers[n.ID()] = n
+		c.upsertPeerLocked(n, flags, entriesPerBuffer)
 	}
 	if len(newPeers) != len(peers) {
 		// Duplicate NodeIDs in the input shouldn't happen, but log if so.
 		c.logf("[unexpected] magicsock.updateNodes: %d peers input but %d unique IDs", len(peers), len(newPeers))
 	}
-	// Clean up state for peers that are gone or have rotated their node
-	// key before upserting, so a node key handed from a removed node to a
-	// new node (control deleted a node and the machine re-registered with
-	// its old node key) isn't seen as a conflict by upsertPeerLocked.
-	// See https://github.com/tailscale/corp/issues/52092.
+	// Clean up node-key-keyed state for peers that are gone or have
+	// rotated their node key.
 	for id, prev := range c.peersByID {
 		if n, ok := newPeers[id]; !ok || n.Key() != prev.Key() {
 			delete(c.derpRoute, prev.Key())
 			delete(c.peerLastDerp, prev.Key())
-			if ep, ok := c.peerMap.endpointForNodeID(id); ok {
-				c.peerMap.deleteEndpoint(ep)
-			}
 		}
-	}
-	for _, n := range peers {
-		c.upsertPeerLocked(n, flags, entriesPerBuffer)
 	}
 	hadPeers := len(c.peersByID) > 0
 	c.peersByID = newPeers
@@ -3397,14 +3370,18 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 		// we don't get this far. If ok was false above, that means it's a key
 		// that differs from the one the NodeID had. But double check.
 		if ep.nodeID != n.ID() {
-			// Both callers remove the endpoints of peers that are gone
-			// before upserting, so ep's node is still a current peer: two
-			// live nodeIDs in one peer list share a node key. controlclient
-			// drops such duplicates, but other SetNetworkMap callers (such
-			// as ingressd) may not, so log it rather than panicking. The
-			// existing endpoint keeps the key. See
-			// https://github.com/tailscale/corp/issues/52092.
-			c.logf("[unexpected] magicsock: node key %s used by both nodeID %v and %v (%q); ignoring %v", n.Key().ShortString(), ep.nodeID, n.ID(), n.Name(), n.ID())
+			// Server error. This is known to be a particular issue for Mullvad
+			// nodes (http://go/corp/27300), so log a distinct error for the
+			// Mullvad and non-Mullvad cases. The error will be logged either way,
+			// so an approximate heuristic is fine.
+			//
+			// When #27300 is fixed, we can delete this branch and log the same
+			// panic for any public key moving.
+			if strings.HasSuffix(n.Name(), ".mullvad.ts.net.") {
+				devPanicf("public key moved between Mullvad nodeIDs (old=%v new=%v, key=%s); see http://go/corp/27300", ep.nodeID, n.ID(), n.Key().String())
+			} else {
+				devPanicf("public key moved between nodeIDs (old=%v new=%v, key=%s)", ep.nodeID, n.ID(), n.Key().String())
+			}
 		} else {
 			// Internal data structures out of sync.
 			devPanicf("public key found in peerMap but not by nodeID")
@@ -3473,19 +3450,6 @@ func (c *Conn) UpsertPeer(n tailcfg.NodeView) {
 		return
 	}
 	flags := c.debugFlagsLocked()
-	if ep, ok := c.peerMap.endpointForNodeKey(n.Key()); ok && ep.nodeID != n.ID() {
-		// The node key moved to a new nodeID, typically because control
-		// deleted the old node and the machine re-registered with its
-		// persisted node key, and this add arrived before the old node's
-		// removal. Treat it as an implicit removal of the old node, which
-		// makes its later RemovePeer a no-op. The relay-server update
-		// below is keyed by node key and so covers the old node too.
-		// See https://github.com/tailscale/corp/issues/52092.
-		c.logf("magicsock: node key %s moved from nodeID %v to %v (%q)", n.Key().ShortString(), ep.nodeID, n.ID(), n.Name())
-		if _, ok := c.removePeerLocked(ep.nodeID); !ok {
-			c.peerMap.deleteEndpoint(ep) // peersByID lacked ep.nodeID
-		}
-	}
 	if prev, ok := c.peersByID[n.ID()]; ok && prev.Key() != n.Key() {
 		delete(c.derpRoute, prev.Key())
 		delete(c.peerLastDerp, prev.Key())
@@ -3527,26 +3491,10 @@ func (c *Conn) RemovePeer(nid tailcfg.NodeID) {
 		c.mu.Unlock()
 		return
 	}
-	prev, ok := c.removePeerLocked(nid)
-	relayClientEnabled := c.relayClientEnabled
-	c.mu.Unlock()
-
-	if ok && buildfeatures.HasNATTraversal && relayClientEnabled {
-		// Tell the relay manager to drop the peer. The run loop no-ops
-		// this if the peer wasn't a relay server.
-		c.relayManager.handleRelayServerRemove(prev.Key())
-	}
-}
-
-// removePeerLocked removes the peer with nodeID nid from c.peersByID,
-// c.peerMap and the node-key-keyed state, returning the removed node. It
-// reports false if nid wasn't a peer. It doesn't update the relay manager.
-//
-// c.mu must be held.
-func (c *Conn) removePeerLocked(nid tailcfg.NodeID) (prev tailcfg.NodeView, ok bool) {
-	prev, ok = c.peersByID[nid]
+	prev, ok := c.peersByID[nid]
 	if !ok {
-		return prev, false
+		c.mu.Unlock()
+		return
 	}
 	delete(c.peersByID, nid)
 	delete(c.derpRoute, prev.Key())
@@ -3562,7 +3510,15 @@ func (c *Conn) removePeerLocked(nid tailcfg.NodeID) (prev tailcfg.NodeView, ok b
 	if dk := prev.DiscoKey(); !dk.IsZero() && !c.peerMap.knownPeerDiscoKey(dk) {
 		delete(c.discoInfo, dk)
 	}
-	return prev, true
+
+	relayClientEnabled := c.relayClientEnabled
+	c.mu.Unlock()
+
+	if buildfeatures.HasNATTraversal && relayClientEnabled {
+		// Tell the relay manager to drop the peer. The run loop no-ops
+		// this if the peer wasn't a relay server.
+		c.relayManager.handleRelayServerRemove(prev.Key())
+	}
 }
 
 // relayCandidateLocked reports whether peer p is eligible to be a relay

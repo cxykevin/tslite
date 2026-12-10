@@ -409,20 +409,11 @@ func (r *HAServiceReconciler) maybeProvision(ctx context.Context, hostname strin
 			return false, fmt.Errorf("error getting DNS name for Service: %w", err)
 		}
 
-		// Publish the IPv4 VIP before the IPv6 one. Previously, this status only held
-		// the IPv4 VIP, so we keep it as svc.status.loadBalancer.ingress[0] as consumers
-		// may rely on this ordering.
-		for _, mapping := range []*ingressservices.Mapping{cfg.IPv4Mapping, cfg.IPv6Mapping} {
-			if mapping == nil {
-				continue
-			}
-			if !mapping.TailscaleServiceIP.IsValid() {
-				return false, fmt.Errorf("Tailscale Service has no address matching Kubernetes Service address %s", mapping.ClusterIP)
-			}
-			lbs = append(lbs, corev1.LoadBalancerIngress{
+		lbs = []corev1.LoadBalancerIngress{
+			{
 				Hostname: dnsName,
-				IP:       mapping.TailscaleServiceIP.String(),
-			})
+				IP:       tsSvcIPv4.String(),
+			},
 		}
 
 		conditionStatus = metav1.ConditionTrue

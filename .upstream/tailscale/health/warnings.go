@@ -115,8 +115,7 @@ var LoginStateWarnable = condRegister(func() *Warnable {
 				return "You are logged out."
 			}
 		},
-		DependsOn:           []*Warnable{IPNStateWarnable},
-		ImpactsConnectivity: true,
+		DependsOn: []*Warnable{IPNStateWarnable},
 	}
 })
 

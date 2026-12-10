@@ -9,7 +9,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -461,6 +460,24 @@ func TestCrossOriginRequests(t *testing.T) {
 	}
 }
 
+func whoResp(capMap map[string][]string) *apitype.WhoIsResponse {
+	resp := &apitype.WhoIsResponse{
+		CapMap: tailcfg.PeerCapMap{},
+	}
+	for cap, rules := range capMap {
+		resp.CapMap[peercap.Cap(cap)] = raw(rules...)
+	}
+	return resp
+}
+
+func raw(in ...string) []tailcfg.RawMessage {
+	var out []tailcfg.RawMessage
+	for _, i := range in {
+		out = append(out, tailcfg.RawMessage(i))
+	}
+	return out
+}
+
 func TestRunForgedProxyHeader(t *testing.T) {
 	zl, err := zap.NewDevelopment()
 	if err != nil {
@@ -530,10 +547,12 @@ func TestRunForgedProxyHeader(t *testing.T) {
 	}
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(10 * time.Second))
-	io.WriteString(c, "PROXY TCP4 "+forgedIP.String()+" 100.100.100.100 12345 443\r\n"+
-		"GET /api/v1/namespaces/kube-system/secrets HTTP/1.1\r\n"+
-		"Host: localhost\r\n"+
-		"Connection: close\r\n\r\n")
+	if _, err := c.Write([]byte("PROXY TCP4 " + forgedIP.String() + " 100.100.100.100 12345 443\r\n" +
+		"GET /api/v1/namespaces/kube-system/secrets HTTP/1.1\r\n" +
+		"Host: localhost\r\n" +
+		"Connection: close\r\n\r\n")); err != nil {
+		t.Fatalf("writing request: %v", err)
+	}
 	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
 	if err != nil {
 		t.Fatalf("reading response: %v", err)
@@ -553,22 +572,4 @@ func TestRunForgedProxyHeader(t *testing.T) {
 	if upstreamReqs > 0 {
 		t.Errorf("upstream got %d requests, want 0", upstreamReqs)
 	}
-}
-
-func whoResp(capMap map[string][]string) *apitype.WhoIsResponse {
-	resp := &apitype.WhoIsResponse{
-		CapMap: tailcfg.PeerCapMap{},
-	}
-	for cap, rules := range capMap {
-		resp.CapMap[peercap.Cap(cap)] = raw(rules...)
-	}
-	return resp
-}
-
-func raw(in ...string) []tailcfg.RawMessage {
-	var out []tailcfg.RawMessage
-	for _, i := range in {
-		out = append(out, tailcfg.RawMessage(i))
-	}
-	return out
 }

@@ -108,6 +108,7 @@ import (
 	"github.com/cxykevin/tslite/internal/wgengine/router"
 	"github.com/cxykevin/tslite/internal/wgengine/wgcfg"
 	"github.com/gaissmai/bart"
+	"github.com/tailscale/wireguard-go/device"
 	"go4.org/mem"
 	"go4.org/netipx"
 	"golang.org/x/net/dns/dnsmessage"
@@ -385,7 +386,6 @@ type LocalBackend struct {
 	// hostinfo is mutated in-place while mu is held.
 	hostinfo          *tailcfg.Hostinfo      // TODO(nickkhyl): move to nodeBackend
 	nmExpiryTimer     tstime.TimerController // for updating netMap on node expiry; can be nil; TODO(nickkhyl): move to nodeBackend
-	nmExpiryAt        time.Time              // wall time at which nmExpiryTimer should fire
 	activeLogin       string                 // last logged LoginName from netMap; TODO(nickkhyl): move to nodeBackend (or remove? it's in [ipn.LoginProfile]).
 	engineStatus      ipn.EngineStatus
 	endpoints         []tailcfg.Endpoint
@@ -408,7 +408,7 @@ type LocalBackend struct {
 	// peerWGState is the current non-zero WireGuard session state per peer,
 	// keyed by stable node ID for delivery on the IPN bus.
 	// Entries are added/updated by [LocalBackend.handlePeerWireGuardState]
-	// and removed when wireguard-go reports [wgengine.PeerWireGuardStateNone]
+	// and removed when wireguard-go reports [device.PeerSessionNone]
 	// (including the synthetic None fired by wireguard-go's RemovePeer path
 	// when a peer is removed from the WG config).
 	peerWGState map[tailcfg.StableNodeID]ipn.PeerState
@@ -1256,14 +1256,6 @@ func (b *LocalBackend) linkChange(delta *netmon.ChangeDelta) {
 
 	b.interfaceState = delta.CurrentState()
 
-	if delta.TimeJumped() && b.nmExpiryTimer != nil {
-		// The timer runs on monotonic time, which on most platforms
-		// does not advance while the device is asleep. Reschedule it
-		// against the wall clock so that a key that expired during
-		// sleep is handled now rather than a sleep's duration late.
-		b.nmExpiryTimer.Reset(max(0, b.nmExpiryAt.Sub(b.clock.Now())))
-	}
-
 	b.pauseOrResumeControlClientLocked()
 	prefs := b.pm.CurrentPrefs()
 	if delta.RebindLikelyRequired && prefs.AutoExitNode().IsSet() {
@@ -1271,10 +1263,8 @@ func (b *LocalBackend) linkChange(delta *netmon.ChangeDelta) {
 	}
 
 	var needReconfig bool
-	// If the network changed and we're using an exit node, we may need to reconfigure.
-	// The LAN routes are either excluded from the tunnel or explicitly routed into it,
-	// depending on whether LAN access is allowed.
-	if delta.RebindLikelyRequired && prefs.ExitNodeID() != "" {
+	// If the network changed and we're using an exit node and allowing LAN access, we may need to reconfigure.
+	if delta.RebindLikelyRequired && prefs.ExitNodeID() != "" && prefs.ExitNodeAllowLANAccess() {
 		b.logf("linkChange: in state %v; updating LAN routes", b.state)
 		needReconfig = true
 	}
@@ -1720,6 +1710,7 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 			SSH_HostKeys:    hostinfo.SSH_HostKeys().AsSlice(),
 			Location:        hostinfo.Location().AsStruct(),
 			Capabilities:    p.Capabilities().AsSlice(),
+			Protocol:        b.peerWGState[p.StableID()].Protocol,
 		}
 		for _, f := range b.extHost.Hooks().SetPeerStatus {
 			f(ps, p, cn)
@@ -2000,9 +1991,6 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 		nextExpiry := b.em.nextPeerExpiry(st.NetMap, now)
 		if !nextExpiry.IsZero() {
 			tmrDuration := nextExpiry.Sub(now) + 10*time.Second
-			// From time package's docs: "The canonical way to strip a
-			// monotonic clock reading is to use t = t.Round(0)."
-			b.nmExpiryAt = now.Add(tmrDuration).Round(0)
 			b.nmExpiryTimer = b.clock.AfterFunc(tmrDuration, func() {
 				b.handleNetmapExpiry(c, st, currCall, tmrDuration)
 			})
@@ -2027,7 +2015,7 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 		b.blockEngineUpdatesLocked(false)
 	}
 
-	if st.LoggedIn && !b.keyExpired && (wasBlocked || authWasInProgress) {
+	if st.LoggedIn && (wasBlocked || authWasInProgress) {
 		if wasBlocked {
 			// Auth completed, unblock the engine
 			b.blockEngineUpdatesLocked(false)
@@ -2062,7 +2050,7 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 			prefs.Persist = st.Persist.AsStruct()
 		}
 	}
-	if st.LoggedIn && !b.keyExpired {
+	if st.LoggedIn {
 		if authWasInProgress {
 			b.resetAuthURLLocked()
 			// Interactive login finished successfully (URL visited).
@@ -5765,6 +5753,12 @@ func (b *LocalBackend) onEditPrefsLocked(_ ipnauth.Actor, mp *ipn.MaskedPrefs, o
 		}
 	}
 
+	if mp.AdvertiseServicesSet {
+		if ns, ok := b.sys.Netstack.GetOK(); ok {
+			ns.UpdateActiveVIPServices(newPrefs.AdvertiseServices())
+		}
+	}
+
 	// This is recorded here in the EditPrefs path, not the setPrefs path on purpose.
 	// recordForEdit records metrics related to edits and changes, not the final state.
 	// If, in the future, we want to record gauge-metrics related to the state of prefs,
@@ -5979,15 +5973,6 @@ func (b *LocalBackend) setPrefsLocked(newp *ipn.Prefs) ipn.PrefsView {
 	b.pauseOrResumeControlClientLocked() // for prefs.Sync changes
 	b.updateWarnSync(prefs)
 	b.updateNoSNATExitNodeWarning(prefs)
-
-	// Netstack handles traffic to a Tailscale Service IP locally only when
-	// this node advertises that Service. Update its set here so that every
-	// path that changes prefs keeps it current, including config file reloads.
-	if buildfeatures.HasServe && (!oldp.Valid() || !views.SliceEqual(oldp.AdvertiseServices(), prefs.AdvertiseServices())) {
-		if ns, ok := b.sys.Netstack.GetOK(); ok {
-			ns.UpdateActiveVIPServices(prefs.AdvertiseServices())
-		}
-	}
 
 	if oldp.ShieldsUp() != newp.ShieldsUp || hostInfoChanged {
 		b.doSetHostinfoFilterServicesLocked()
@@ -6244,16 +6229,23 @@ func (b *LocalBackend) NetMapWithPeers() *netmap.NetworkMap {
 // not call back into wireguard-go. Acquiring b.mu here can deadlock with
 // LocalBackend operations that hold b.mu while waiting for wireguard-go to make
 // progress.
-func (b *LocalBackend) onPeerWireGuardState(peerKey key.NodePublic, state wgengine.PeerWireGuardState) {
-	st := peerWireGuardStateFromEngine(state)
+func (b *LocalBackend) onPeerWireGuardState(peerKey key.NodePublic, si device.PeerSessionInfo) {
+	st := peerWireGuardStateFromDevice(si.State)
+	var protocol string
+	if si.State == device.PeerSessionEstablished {
+		protocol = ipnstate.ProtocolWireGuardV1
+		if si.Hybrid {
+			protocol = ipnstate.ProtocolWireGuardV1TSPQHybridV1
+		}
+	}
 	// 10ms granularity is plenty for diagnostics and keeps the JSON form short.
 	at := b.clock.Now().Round(10 * time.Millisecond)
 	b.peerWGStateQueue.Add(func() {
-		b.handlePeerWireGuardState(peerKey, st, at)
+		b.handlePeerWireGuardState(peerKey, st, protocol, at)
 	})
 }
 
-func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.PeerWireGuardState, at time.Time) {
+func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.PeerWireGuardState, protocol string, at time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -6282,24 +6274,31 @@ func (b *LocalBackend) handlePeerWireGuardState(peerKey key.NodePublic, st ipn.P
 		delete(b.peerWGStableIDByKey, peerKey)
 		addPeerWGStateMetric(old.PeerWireGuardState, -1)
 	} else {
-		old := b.peerWGState[id].PeerWireGuardState
-		if old == st {
-			return
-		}
-		if old != ipn.PeerWireGuardStateNone {
-			addPeerWGStateMetric(old, -1)
+		old := b.peerWGState[id]
+		if old.PeerWireGuardState == st {
+			if old.Protocol == protocol {
+				return
+			}
+			// The peer rekeyed and stays in the same state.
+			at = old.PeerWireGuardStateAt
+		} else {
+			if old.PeerWireGuardState != ipn.PeerWireGuardStateNone {
+				addPeerWGStateMetric(old.PeerWireGuardState, -1)
+			}
+			addPeerWGStateMetric(st, 1)
 		}
 		mak.Set(&b.peerWGState, id, ipn.PeerState{
 			PeerWireGuardState:   st,
 			PeerWireGuardStateAt: at,
+			Protocol:             protocol,
 		})
 		mak.Set(&b.peerWGStableIDByKey, peerKey, id)
-		addPeerWGStateMetric(st, 1)
 	}
 	b.sendToLocked(ipn.Notify{
 		PeerState: map[tailcfg.StableNodeID]ipn.PeerState{id: {
 			PeerWireGuardState:   st,
 			PeerWireGuardStateAt: at,
+			Protocol:             protocol,
 		}},
 	}, allClients)
 }
@@ -6315,18 +6314,18 @@ func addPeerWGStateMetric(state ipn.PeerWireGuardState, delta int64) {
 	}
 }
 
-func peerWireGuardStateFromEngine(state wgengine.PeerWireGuardState) ipn.PeerWireGuardState {
+func peerWireGuardStateFromDevice(state device.PeerSessionState) ipn.PeerWireGuardState {
 	switch state {
-	case wgengine.PeerWireGuardStateNone:
+	case device.PeerSessionNone:
 		return ipn.PeerWireGuardStateNone
-	case wgengine.PeerWireGuardStateHandshake:
+	case device.PeerSessionHandshake:
 		return ipn.PeerWireGuardStateHandshake
-	case wgengine.PeerWireGuardStateEstablished:
+	case device.PeerSessionEstablished:
 		return ipn.PeerWireGuardStateEstablished
-	case wgengine.PeerWireGuardStateExpired:
+	case device.PeerSessionExpired:
 		return ipn.PeerWireGuardStateExpired
 	default:
-		panic(fmt.Sprintf("unexpected wgengine.PeerWireGuardState %d", state))
+		panic(fmt.Sprintf("unexpected wireguard-go PeerSessionState %d", state))
 	}
 }
 
@@ -7067,15 +7066,9 @@ func (b *LocalBackend) routerConfigLocked(cfg *wgcfg.Config, prefs ipn.PrefsView
 	}
 	for vip := range vipServiceIPs {
 		if (vip.Is4() && v4) || (vip.Is6() && v6) {
-			p := netip.PrefixFrom(vip, vip.BitLen())
-			rs.Routes = append(rs.Routes, p)
-			rs.ServiceAddrs = append(rs.ServiceAddrs, p)
+			rs.Routes = append(rs.Routes, netip.PrefixFrom(vip, vip.BitLen()))
 		}
 	}
-	// The loop above fills rs.ServiceAddrs in map iteration order, which
-	// varies between calls. Sort it, because router.Config.Equal compares
-	// slices in order.
-	slices.SortFunc(rs.ServiceAddrs, netip.Prefix.Compare)
 
 	// Get any extra Routes an extension may want installed.
 	if extensionRoutesFx, ok := b.extHost.hooks.ExtraRouterConfigRoutes.GetOk(); ok {

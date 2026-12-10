@@ -21,7 +21,6 @@ import (
 	"github.com/cxykevin/tslite/internal/tailcfg/nodecap"
 	"github.com/cxykevin/tslite/internal/tailcfg/peercap"
 	"github.com/cxykevin/tslite/internal/types/ipproto"
-	"github.com/cxykevin/tslite/internal/types/nettype"
 	"github.com/cxykevin/tslite/internal/util/dnsname"
 	"github.com/cxykevin/tslite/internal/util/mak"
 	"github.com/cxykevin/tslite/internal/util/set"
@@ -121,16 +120,6 @@ type FunnelConn struct {
 	// node which is relaying the connection. That address
 	// can be found in Conn.RemoteAddr.
 	Src netip.AddrPort
-}
-
-// CloseWrite implements [nettype.TCPWriteCloser].
-// As of 2026-11-25, the [net.Conn] embedded inside a [FunnelConn] always comes
-// from PeerAPI, so it is always a TCP connection that supports CloseWrite().
-func (fc *FunnelConn) CloseWrite() error {
-	if hc, ok := fc.Conn.(nettype.TCPWriteCloser); ok {
-		return hc.CloseWrite()
-	}
-	return nil
 }
 
 // WebServerConfig describes a web server's configuration.

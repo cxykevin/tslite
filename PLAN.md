@@ -5,7 +5,7 @@
 | 阶段 | 状态 | 结果 |
 |---|---|---|
 | P0 仓库与工具 | 完成 | https://github.com/cxykevin/tslite；`tools/fork.py`、`tools/fixbuildtags.py` |
-| P1 机械 fork | 完成 | 254 包 / 1143 文件迁入 `internal/`，`go build ./...` 通过 |
+| P1 机械 fork | 完成 | 253 包 / 1139 文件迁入 `internal/`（v1.106.4），`go build ./...` 通过 |
 | P2 根包裁剪 | 完成 | 2550 → 1537 行；AuthURL callback、SetLogger、Dir 默认、ListenTLSConfig |
 | P3 固化 omit | 完成 | buildfeatures 与文件级 tag 写入源码，默认构建即裁剪，保留 OAuth |
 | P4 测试 | 完成 | `tslite_test.go` + `integration_test.go`（`-tags=integration`） |
@@ -21,8 +21,8 @@
 >
 > 仓库：https://github.com/cxykevin/tslite（已创建并推送初始提交）
 >
-> 上游基线：`tailscale/tailscale@5ad3413af4fb992231d4b9f21abffce3a9e878ef`（2026-12-03）
-> 本地副本：`.upstream/tailscale`（40MB，1845 个非测试 .go 文件）
+> 上游基线：`tailscale/tailscale@495fc46e0376ace00c2c941cafd9d43a7be01e73`（v1.106.4，2026-12-03）
+> 本地副本：`.upstream/tailscale`（32MB，1825 个非测试 .go 文件）
 
 ---
 
@@ -338,7 +338,6 @@ ControlURL string
 Ephemeral  bool
 AdvertiseTags []string
 Port       uint16
-Tailnet    tailcfg.StableTailnetID
 Tun        tun.Device
 SystemDial netx.DialFunc
 Logf       logger.Logf       // 默认 logger.Logf

@@ -1,7 +1,9 @@
 # 上游同步说明
 
 - 上游仓库：`https://github.com/tailscale/tailscale`
-- 基线提交：`5ad3413af4fb992231d4b9f21abffce3a9e878ef`（2026-12-03）
+- 上游版本：`v1.106.4`（最新稳定版，2026-12-03）
+- 基线提交：`495fc46e0376ace00c2c941cafd9d43a7be01e73`（2026-12-03）
+- 对应 tslite 版本：`0.0.2`
 - 基线位置：`.upstream/tailscale`（已入库，作为嵌套 Go module，不参与根模块编译）
 - 根模块完全自包含：`internal/` 已包含全部依赖，`go.mod` 不 require `tailscale.com`
 - 许可：BSD-3-Clause，见 `LICENSE` 与 `NOTICE`

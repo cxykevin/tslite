@@ -43,7 +43,7 @@ func (w *Writer) Write(p []byte) (n int, err error) {
 
 	w.pending = bytes.Clone(buf[end:])
 	if end > 0 {
-		r := bytes.ReplaceAll(buf[:end], []byte("\n"), []byte("\n\r"))
+		r := bytes.Replace(buf[:end], []byte("\n"), []byte("\n\r"), -1)
 		w.write(string(r))
 	}
 	return len(p), nil
