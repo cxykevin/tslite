@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	tailscaleroot "tailscale.com"
+	"github.com/cxykevin/tslite/internal/tailscaleroot"
 	"github.com/cxykevin/tslite/internal/types/lazy"
 )
 

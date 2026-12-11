@@ -26,7 +26,7 @@ UPSTREAM_DEFAULT = os.path.join(ROOT, ".upstream", "tailscale")
 
 SOURCE_EXTS = (".go", ".s", ".S", ".c", ".cc", ".cpp", ".h")
 
-IMPORT_RE = re.compile(r'"tailscale\.com/([^"]+)"')
+IMPORT_RE = re.compile(r'"tailscale\.com(?:/([^"]*))?"')
 
 
 def go_list(upstream):
@@ -84,7 +84,10 @@ def scan_imports(dirpath):
         except (OSError, UnicodeDecodeError):
             continue
         for m in IMPORT_RE.finditer(src):
-            found.add("tailscale.com/" + m.group(1))
+            dep = "tailscale.com"
+            if m.group(1):
+                dep += "/" + m.group(1)
+            found.add(dep)
     return found
 
 
@@ -117,6 +120,11 @@ def rewrite_imports(path, pkg):
 
     def repl(m):
         target = m.group(1)
+        if not target:
+            # The bare "tailscale.com" package only supplies version.txt
+            # metadata. Replace it with the local tailscaleroot package so the
+            # fork does not depend on the upstream module.
+            return '"%s/internal/tailscaleroot"' % MODULE
         if target == "tsnet":
             return '"%s"' % MODULE
         return '"%s/internal/%s"' % (MODULE, remap_internal(target))
@@ -132,7 +140,7 @@ def rewrite_imports(path, pkg):
         if in_block and stripped == ")":
             in_block = False
             continue
-        if (in_block or stripped.startswith("import ")) and '"tailscale.com/' in line:
+        if (in_block or stripped.startswith("import ")) and '"tailscale.com' in line:
             new = IMPORT_RE.sub(repl, line)
             if new != line:
                 lines[i] = new
@@ -209,6 +217,10 @@ def main():
     while queue:
         pkg, dirpath, _ = queue.pop()
         for dep in scan_imports(dirpath):
+            if dep == "tailscale.com":
+                # The local tailscaleroot package replaces upstream's root
+                # package (it only provides version metadata).
+                continue
             if dep in pkgs_by_name:
                 continue
             rel = dep[len("tailscale.com/"):]

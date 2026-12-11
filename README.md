@@ -84,6 +84,18 @@ ln, err := srv.ListenTLSConfig("tcp", ":443", &tls.Config{
 
 已登录状态下 AuthKey 会被忽略；设置 `TSNET_FORCE_LOGIN=1` 可强制重新登录。
 
+## fake-IP / TUN 代理环境
+
+如果本机默认路由被 mihomo/Clash 等 fake-IP TUN 接管，tslite 默认的 `netns`
+拨号会绑定物理网卡，控制平面连接可能卡在 `SYN-SENT`。把 `Server.SystemDial`
+换成普通 `net.Dialer`，让内核按路由表走代理即可：
+
+```go
+srv.SystemDial = func(ctx context.Context, network, address string) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, network, address)
+}
+```
+
 ## 日志与状态存储
 
 ```go
